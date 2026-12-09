@@ -1,12 +1,15 @@
 /**
  * Generates the drop-in open-source browser SDK served at GET /sdk/aegispay.js.
+ * Works on ANY website, static HTML page, React/Next.js/Vue app, WordPress site,
+ * or mobile WebView with ZERO API keys and ZERO backend code required.
+ *
  * Uses only safe DOM primitives (createElement/textContent) and enforces strict
  * postMessage origin verification against the serving gateway origin.
  */
 export function buildEmbedSdkScript(gatewayOrigin: string): string {
   const safeOriginJson = JSON.stringify(gatewayOrigin.replace(/\/+$/, ''));
 
-  return `/* AegisPay Open-Source Checkout SDK v1.0 (MIT License) */
+  return `/* AegisPay Open-Source Zero-Key Checkout SDK v2.0 (MIT License) */
 (function (global) {
   'use strict';
 
@@ -22,6 +25,7 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
     }
     return FALLBACK_ORIGIN;
   })();
+
   var activeOverlay = null;
   var activeListener = null;
 
@@ -38,6 +42,48 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
       activeOverlay.parentNode.removeChild(activeOverlay);
     }
     activeOverlay = null;
+  }
+
+  /**
+   * Zero-API-key session creation: calls POST /api/v1/public/checkout directly
+   * from any browser or mobile WebView without requiring API keys or a backend.
+   */
+  function createPublicSession(options) {
+    var opts = options || {};
+    var amount = Number(opts.amount);
+    if (!isFinite(amount) || amount < 1) {
+      return Promise.reject(new Error('AegisPay.pay requires a valid positive amount.'));
+    }
+
+    var payload = {
+      amount: amount,
+      currency: opts.currency || 'INR',
+      description: opts.description || 'Online Payment',
+      orderId: opts.orderId || '',
+      upiId: opts.upiId || opts.merchantVpa || '',
+      merchantName: opts.merchantName || '',
+      accentColor: opts.accentColor || '',
+      payoutAccountName: opts.payoutAccountName || '',
+      payoutBankName: opts.payoutBankName || '',
+      payoutAccountNumber: opts.payoutAccountNumber || '',
+      payoutIfscOrSwift: opts.payoutIfscOrSwift || '',
+      customerName: opts.customerName || '',
+      customerEmail: opts.customerEmail || '',
+      returnUrl: opts.returnUrl || ''
+    };
+
+    return fetch(GATEWAY_ORIGIN + '/api/v1/public/checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (res) {
+      return res.json().then(function (data) {
+        if (!res.ok || !data || !data.id) {
+          throw new Error((data && data.error) || 'Could not start AegisPay checkout session.');
+        }
+        return data;
+      });
+    });
   }
 
   function openCheckout(options) {
@@ -141,7 +187,35 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
     };
     global.addEventListener('message', activeListener);
 
-    return { close: closeModal };
+    return { close: closeModal, sessionId: sessionId };
+  }
+
+  /**
+   * 1-line zero-API-key checkout launcher:
+   * AegisPay.pay({ amount: 499, description: 'Pro Plan', onSuccess: (receipt) => {} })
+   */
+  function pay(options) {
+    var opts = options || {};
+    if (opts.sessionId && isValidSessionId(opts.sessionId)) {
+      return Promise.resolve(openCheckout(opts));
+    }
+    return createPublicSession(opts).then(function (session) {
+      var handle = openCheckout({
+        sessionId: session.id,
+        onSuccess: opts.onSuccess,
+        onRejected: opts.onRejected,
+        onClose: opts.onClose
+      });
+      if (typeof opts.onSessionCreated === 'function') {
+        opts.onSessionCreated(session);
+      }
+      return { session: session, close: handle.close };
+    }).catch(function (err) {
+      if (typeof opts.onError === 'function') {
+        opts.onError(err);
+      }
+      throw err;
+    });
   }
 
   function getSessionStatus(sessionId) {
@@ -184,7 +258,7 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
               sessionId: sid,
               onSuccess: opts.onSuccess,
               onRejected: opts.onRejected,
-              onClose: opts.onClose,
+              onClose: opts.onClose
             });
           })
           .finally(function () {
@@ -192,6 +266,15 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
           });
       } else if (opts.sessionId) {
         openCheckout(opts);
+      } else if (opts.amount) {
+        btn.disabled = true;
+        pay(opts)
+          .catch(function () {
+            // Surface via opts.onError if provided
+          })
+          .finally(function () {
+            btn.disabled = false;
+          });
       }
     });
 
@@ -199,13 +282,65 @@ export function buildEmbedSdkScript(gatewayOrigin: string): string {
     return btn;
   }
 
+  // Zero-JavaScript declarative HTML button support:
+  // Any <button data-aegispay-amount="499" data-aegispay-description="Pro Plan"> works automatically!
+  function bindDeclarativeButtons() {
+    if (global.__aegispayDeclarativeBound) return;
+    global.__aegispayDeclarativeBound = true;
+
+    document.addEventListener('click', function (event) {
+      var target = event.target;
+      if (!target || typeof target.closest !== 'function') return;
+      var trigger = target.closest('[data-aegispay-amount]');
+      if (!trigger) return;
+
+      var rawAmount = trigger.getAttribute('data-aegispay-amount');
+      var amount = Number(rawAmount);
+      if (!isFinite(amount) || amount < 1) return;
+
+      event.preventDefault();
+      if (trigger.getAttribute('data-aegispay-loading') === '1') return;
+      trigger.setAttribute('data-aegispay-loading', '1');
+
+      pay({
+        amount: amount,
+        currency: trigger.getAttribute('data-aegispay-currency') || 'INR',
+        description: trigger.getAttribute('data-aegispay-description') || 'Online Payment',
+        orderId: trigger.getAttribute('data-aegispay-order-id') || '',
+        upiId: trigger.getAttribute('data-aegispay-upi') || '',
+        merchantName: trigger.getAttribute('data-aegispay-merchant') || '',
+        accentColor: trigger.getAttribute('data-aegispay-color') || '',
+        returnUrl: trigger.getAttribute('data-aegispay-return-url') || '',
+        onSuccess: function (receipt) {
+          trigger.dispatchEvent(new CustomEvent('aegispay:success', { bubbles: true, detail: receipt }));
+        },
+        onRejected: function (receipt) {
+          trigger.dispatchEvent(new CustomEvent('aegispay:rejected', { bubbles: true, detail: receipt }));
+        },
+        onClose: function () {
+          trigger.dispatchEvent(new CustomEvent('aegispay:close', { bubbles: true }));
+        }
+      })
+        .catch(function (err) {
+          trigger.dispatchEvent(new CustomEvent('aegispay:error', { bubbles: true, detail: err }));
+        })
+        .finally(function () {
+          trigger.removeAttribute('data-aegispay-loading');
+        });
+    });
+  }
+
+  bindDeclarativeButtons();
+
   global.AegisPay = {
-    version: '1.0.0',
+    version: '2.0.0',
     origin: GATEWAY_ORIGIN,
+    pay: pay,
+    createPublicSession: createPublicSession,
     openCheckout: openCheckout,
     closeCheckout: closeModal,
     getSessionStatus: getSessionStatus,
-    renderPayButton: renderPayButton,
+    renderPayButton: renderPayButton
   };
 })(window);
 `;

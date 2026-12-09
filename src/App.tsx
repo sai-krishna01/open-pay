@@ -21,7 +21,9 @@ import { OverviewView } from './components/OverviewView';
 import { ReceiveMoneyView } from './components/ReceiveMoneyView';
 import { SecurityShieldView } from './components/SecurityShieldView';
 import { TransactionsView } from './components/TransactionsView';
+import { merchantApiFetch, type LiveServerSessionSummary } from './lib/consoleApi';
 import { auth, googleProvider } from './lib/firebase';
+import { mergeServerSessionsIntoLedger } from './lib/sessionLedger';
 import {
   createBannedDeviceCloud,
   createTransactionCloud,
@@ -70,6 +72,35 @@ function readLiveSessionFromUrl(): { sessionId: string; embedded: boolean } | nu
   return { sessionId: sid, embedded: params.get('embed') === '1' };
 }
 
+interface InstantZeroKeyCheckoutParams {
+  amount: number;
+  currency: string;
+  description: string;
+  orderId: string;
+  upiId: string;
+  merchantName: string;
+  returnUrl: string;
+  embedded: boolean;
+}
+
+function readInstantZeroKeyCheckoutFromUrl(): InstantZeroKeyCheckoutParams | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('checkout') !== '1') return null;
+  const amount = Number(params.get('amount'));
+  if (!Number.isFinite(amount) || amount < 1) return null;
+  return {
+    amount,
+    currency: (params.get('currency') || 'INR').toUpperCase(),
+    description: params.get('desc') || params.get('description') || 'Online Payment',
+    orderId: params.get('orderId') || '',
+    upiId: params.get('upi') || params.get('upiId') || '',
+    merchantName: params.get('merchant') || '',
+    returnUrl: params.get('returnUrl') || '',
+    embedded: params.get('embed') === '1',
+  };
+}
+
 function GatewayConsole() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -77,6 +108,9 @@ function GatewayConsole() {
     sessionId: string;
     embedded: boolean;
   } | null>(() => readLiveSessionFromUrl());
+  const [instantCheckoutPending, setInstantCheckoutPending] =
+    useState<InstantZeroKeyCheckoutParams | null>(() => readInstantZeroKeyCheckoutFromUrl());
+  const [instantCheckoutError, setInstantCheckoutError] = useState('');
   const [standaloneSession, setStandaloneSession] = useState<PaymentLinkPayload | null>(() => {
     if (typeof window === 'undefined') return null;
     return parsePaymentLinkParams(window.location.search);
@@ -101,6 +135,7 @@ function GatewayConsole() {
   );
   const [selectedTx, setSelectedTx] = useState<TransactionRecord | null>(null);
   const [attemptTimestamps, setAttemptTimestamps] = useState<number[]>([]);
+  const [serverSessions, setServerSessions] = useState<LiveServerSessionSummary[]>([]);
 
   const currentFingerprint = useMemo(() => {
     if (typeof window === 'undefined') return 'fp_server0000000000';
@@ -128,11 +163,78 @@ function GatewayConsole() {
     if (typeof window === 'undefined') return;
     const handlePopState = () => {
       setLiveSessionRoute(readLiveSessionFromUrl());
+      setInstantCheckoutPending(readInstantZeroKeyCheckoutFromUrl());
       setStandaloneSession(parsePaymentLinkParams(window.location.search));
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
+
+  // Automatically initialize a zero-API-key server checkout session when opened via /?checkout=1&amount=...
+  useEffect(() => {
+    if (!instantCheckoutPending || liveSessionRoute) return;
+    let cancelled = false;
+    async function initPublicSession() {
+      setInstantCheckoutError('');
+      try {
+        const res = await fetch('/api/v1/public/checkout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            amount: instantCheckoutPending?.amount,
+            currency: instantCheckoutPending?.currency,
+            description: instantCheckoutPending?.description,
+            orderId: instantCheckoutPending?.orderId,
+            upiId: instantCheckoutPending?.upiId,
+            merchantName: instantCheckoutPending?.merchantName,
+            returnUrl: instantCheckoutPending?.returnUrl,
+          }),
+        });
+        const data = (await res.json()) as { id?: string; error?: string };
+        if (cancelled) return;
+        if (!res.ok || !data.id) {
+          setInstantCheckoutError(data.error || 'Could not start checkout session.');
+          return;
+        }
+        const embedded = Boolean(instantCheckoutPending?.embedded);
+        setLiveSessionRoute({ sessionId: data.id, embedded });
+        setInstantCheckoutPending(null);
+        const nextUrl = `/?session=${encodeURIComponent(data.id)}${embedded ? '&embed=1' : ''}`;
+        window.history.replaceState({}, '', nextUrl);
+      } catch {
+        if (!cancelled) {
+          setInstantCheckoutError('Network error while starting verified checkout.');
+        }
+      }
+    }
+    void initPublicSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [instantCheckoutPending, liveSessionRoute]);
+
+  async function refreshServerSessions() {
+    try {
+      const res = await merchantApiFetch('/api/v1/sessions');
+      if (!res.ok) return;
+      const data = (await res.json()) as { sessions?: LiveServerSessionSummary[] };
+      if (Array.isArray(data.sessions)) {
+        setServerSessions(data.sessions);
+      }
+    } catch {
+      // Ignore transient console poll errors
+    }
+  }
+
+  // Keep real server payment sessions synced with Overview & Transactions while in console
+  useEffect(() => {
+    if (liveSessionRoute || standaloneSession) return;
+    void refreshServerSessions();
+    const id = window.setInterval(() => {
+      void refreshServerSessions();
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [liveSessionRoute, standaloneSession]);
 
   // Load Firestore data when authenticated
   useEffect(() => {
@@ -235,6 +337,26 @@ function GatewayConsole() {
     if (user) {
       await saveMerchantConfigCloud(user.uid, next);
     }
+    // Sync payout identity to server default profile so zero-key embeds immediately use updated UPI/Bank
+    try {
+      await merchantApiFetch('/api/gateway/merchant-profile', {
+        method: 'POST',
+        body: JSON.stringify({
+          merchantName: next.brandName,
+          merchantSupportEmail: next.supportEmail,
+          accentColor: next.accentColor,
+          currency: next.currency,
+          merchantVpa: next.upiVpa,
+          payoutAccountName: next.payoutAccountName,
+          payoutBankName: next.payoutBankName,
+          payoutAccountNumber: next.payoutAccountNumber,
+          payoutIfscOrSwift: next.payoutIfscOrSwift,
+          webhookUrl: next.webhookUrl,
+        }),
+      });
+    } catch {
+      // Non-fatal profile sync error
+    }
   }
 
   async function handleRecordTransaction(tx: TransactionRecord) {
@@ -313,6 +435,25 @@ function GatewayConsole() {
   }
 
   async function handleCaptureUtr(tx: TransactionRecord, utr: string) {
+    if (tx.id.startsWith('cs_')) {
+      const res = await merchantApiFetch(`/api/v1/sessions/${encodeURIComponent(tx.id)}/confirm`, {
+        method: 'POST',
+        body: JSON.stringify({ utr }),
+      });
+      if (res.ok) {
+        await refreshServerSessions();
+        const confirmedTx: TransactionRecord = {
+          ...tx,
+          status: 'CAPTURED',
+          utr,
+          webhookStatus: 'DELIVERED',
+          updatedAt: new Date().toISOString(),
+        };
+        if (selectedTx?.id === tx.id) setSelectedTx(confirmedTx);
+      }
+      return;
+    }
+
     const updated: TransactionRecord = {
       ...tx,
       status: 'CAPTURED',
@@ -333,6 +474,24 @@ function GatewayConsole() {
   }
 
   async function handleRejectTransaction(tx: TransactionRecord) {
+    if (tx.id.startsWith('cs_')) {
+      const res = await merchantApiFetch(`/api/v1/sessions/${encodeURIComponent(tx.id)}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res.ok) {
+        await refreshServerSessions();
+        const rejectedTx: TransactionRecord = {
+          ...tx,
+          status: 'FAILED',
+          webhookStatus: 'DELIVERED',
+          updatedAt: new Date().toISOString(),
+        };
+        if (selectedTx?.id === tx.id) setSelectedTx(rejectedTx);
+      }
+      return;
+    }
+
     const updated: TransactionRecord = {
       ...tx,
       status: 'FAILED',
@@ -443,12 +602,47 @@ function GatewayConsole() {
     return attemptTimestamps.filter((ts) => ts >= cutoff).length;
   }, [attemptTimestamps]);
 
+  const mergedTransactions = useMemo(
+    () => mergeServerSessionsIntoLedger(transactions, serverSessions, user?.uid || config.ownerId),
+    [transactions, serverSessions, user?.uid, config.ownerId]
+  );
+
   const pendingBankReviewCount = useMemo(
-    () => transactions.filter((t) => t.status === 'INITIATED').length,
-    [transactions]
+    () => mergedTransactions.filter((t) => t.status === 'INITIATED').length,
+    [mergedTransactions]
   );
 
   const currentNavLabel = NAV_ITEMS.find((i) => i.id === activeTab)?.label || 'Overview';
+
+  // Render loading / error state while initializing a zero-key direct checkout link (/?checkout=1&amount=...)
+  if (instantCheckoutPending && !liveSessionRoute) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 text-center space-y-3">
+          <p className="text-sm font-semibold text-slate-900">
+            {instantCheckoutError ? 'Checkout Link Error' : 'Initializing Verified Checkout...'}
+          </p>
+          <p className="text-xs text-slate-600">
+            {instantCheckoutError ||
+              'Locking order amount and generating your live UPI QR and bank transfer details.'}
+          </p>
+          {instantCheckoutError && !instantCheckoutPending.embedded && (
+            <button
+              type="button"
+              onClick={() => {
+                setInstantCheckoutPending(null);
+                setInstantCheckoutError('');
+                window.history.pushState({}, '', '/');
+              }}
+              className="px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800"
+            >
+              Return to Console
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   // Render tamper-proof Server Session Checkout when opened via /?session=cs_... or /sdk/aegispay.js iframe
   if (liveSessionRoute) {
@@ -660,7 +854,7 @@ function GatewayConsole() {
               {activeTab === 'overview' && (
                 <OverviewView
                   config={config}
-                  transactions={transactions}
+                  transactions={mergedTransactions}
                   bannedCount={activeBannedFingerprints.length}
                   webhookCount={webhooks.length}
                   onNavigate={(tab) => setActiveTab(tab)}
@@ -679,12 +873,13 @@ function GatewayConsole() {
                   onOpenCustomerCheckout={handleOpenCustomerCheckout}
                   onOpenLiveSession={handleOpenLiveSession}
                   onGoToPendingLedger={() => setActiveTab('transactions')}
+                  onServerSessionsChanged={() => void refreshServerSessions()}
                 />
               )}
 
               {activeTab === 'transactions' && (
                 <TransactionsView
-                  transactions={transactions}
+                  transactions={mergedTransactions}
                   selectedTx={selectedTx}
                   onSelectTx={setSelectedTx}
                   onRefundTx={handleRefundTransaction}
@@ -708,6 +903,7 @@ function GatewayConsole() {
                     setSelectedTx(tx);
                     setActiveTab('transactions');
                   }}
+                  onServerSessionsChanged={() => void refreshServerSessions()}
                 />
               )}
 
@@ -729,6 +925,7 @@ function GatewayConsole() {
                   webhooks={webhooks}
                   onSaveConfig={handleSaveConfig}
                   onRecordWebhook={handleRecordWebhook}
+                  onServerSessionsChanged={() => void refreshServerSessions()}
                 />
               )}
             </>

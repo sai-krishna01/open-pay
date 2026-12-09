@@ -40,6 +40,7 @@ interface ReceiveMoneyViewProps {
   onOpenCustomerCheckout: (payload: PaymentLinkPayload) => void;
   onOpenLiveSession: (sessionId: string) => void;
   onGoToPendingLedger: () => void;
+  onServerSessionsChanged?: () => void;
 }
 
 const ACQUIRER_ENV_HINTS: Record<CardAcquirer, string> = {
@@ -60,6 +61,7 @@ export function ReceiveMoneyView({
   onOpenCustomerCheckout,
   onOpenLiveSession,
   onGoToPendingLedger,
+  onServerSessionsChanged,
 }: ReceiveMoneyViewProps) {
   // Receiving account settings state
   const [upiVpa, setUpiVpa] = useState(config.upiVpa);
@@ -136,6 +138,10 @@ export function ReceiveMoneyView({
 
   useEffect(() => {
     void refreshLiveSessions();
+    const id = window.setInterval(() => {
+      void refreshLiveSessions();
+    }, 4000);
+    return () => window.clearInterval(id);
   }, []);
 
   // Fetch genuine scannable ₹1 UPI test QR for the currently entered VPA
@@ -264,6 +270,7 @@ export function ReceiveMoneyView({
       }
       setCreatedServerSession(data);
       void refreshLiveSessions();
+      onServerSessionsChanged?.();
       if (openImmediately) {
         onOpenLiveSession(data.id);
       }
@@ -309,6 +316,7 @@ export function ReceiveMoneyView({
         );
       }
       void refreshLiveSessions();
+      onServerSessionsChanged?.();
     } finally {
       setIngestingAlert(false);
     }
@@ -322,8 +330,25 @@ export function ReceiveMoneyView({
         body: JSON.stringify({}),
       });
       await refreshLiveSessions();
+      onServerSessionsChanged?.();
     } finally {
       setSessionActionId('');
+    }
+  }
+
+  function handleLoadPendingSms(session: LiveServerSessionSummary) {
+    const currencyPrefix =
+      session.currency === 'USD' ? 'USD ' : session.currency === 'EUR' ? 'EUR ' : 'Rs. ';
+    const amountFormatted = session.amount.toFixed(2);
+    const ref = session.submittedUtr || '434298765432';
+    setSmsRawText(
+      `${currencyPrefix}${amountFormatted} credited to a/c XX2041 via UPI Ref No ${ref}`
+    );
+    setIngestFeedback('');
+    setIngestError('');
+    const el = document.getElementById('bank-sms-input');
+    if (el) {
+      el.focus();
     }
   }
 
@@ -1008,6 +1033,16 @@ export function ReceiveMoneyView({
                       </td>
                       <td className="py-2.5 pl-3 pr-6 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-2">
+                          {s.status === 'PENDING_VERIFICATION' && s.submittedUtr && (
+                            <button
+                              type="button"
+                              onClick={() => handleLoadPendingSms(s)}
+                              className="text-slate-700 hover:text-blue-700 hover:underline font-medium"
+                              title="Pre-fill matching bank credit SMS into the parser on the left"
+                            >
+                              Load SMS
+                            </button>
+                          )}
                           {(s.status === 'PENDING_VERIFICATION' || s.status === 'OPEN') && (
                             <>
                               <button

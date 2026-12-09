@@ -19,6 +19,12 @@ import {
   PaymentVerificationStore,
   type ServerCheckoutSession,
 } from './src/server/paymentVerificationEngine';
+import {
+  buildDemoStoreHtml,
+  MerchantProfileStore,
+  sanitizePublicCheckoutInput,
+  SlidingWindowRateLimiter,
+} from './src/server/publicCheckout';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,13 +42,19 @@ const ENV_BRIDGE_SECRET = (process.env.BANK_BRIDGE_SECRET || '').trim();
 // safely without ever storing hardcoded secrets or exposing wildcard CORS on admin routes.
 const CONSOLE_SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
 
-// Fixed server-confined persistence path for open-source self-hosted deployments
+// Fixed server-confined persistence paths for open-source self-hosted deployments
 const DATA_DIR = path.resolve(__dirname, 'data');
 const SESSIONS_DB_PATH = path.resolve(DATA_DIR, 'gateway-sessions.json');
-if (!SESSIONS_DB_PATH.startsWith(DATA_DIR + path.sep)) {
+const MERCHANT_PROFILE_PATH = path.resolve(DATA_DIR, 'merchant-profile.json');
+if (
+  !SESSIONS_DB_PATH.startsWith(DATA_DIR + path.sep) ||
+  !MERCHANT_PROFILE_PATH.startsWith(DATA_DIR + path.sep)
+) {
   throw new Error('Invalid persistence path configuration.');
 }
 const verificationStore = new PaymentVerificationStore(SESSIONS_DB_PATH);
+const merchantProfileStore = new MerchantProfileStore(MERCHANT_PROFILE_PATH);
+const publicCheckoutLimiter = new SlidingWindowRateLimiter(30, 60_000);
 
 function timingSafeEqualStr(a: string, b: string): boolean {
   if (!a || !b) return false;
@@ -250,7 +262,7 @@ async function startServer() {
   app.use(express.json({ limit: '64kb' }));
 
   // =========================================================================
-  // OPEN-SOURCE DROP-IN CHECKOUT SDK (/sdk/aegispay.js)
+  // OPEN-SOURCE DROP-IN CHECKOUT SDK (/sdk/aegispay.js) & LIVE DEMO STORE
   // =========================================================================
   app.get('/sdk/aegispay.js', (req, res) => {
     const origin = getRequestOrigin(req);
@@ -258,6 +270,65 @@ async function startServer() {
     res.setHeader('Cache-Control', 'public, max-age=300');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.send(buildEmbedSdkScript(origin));
+  });
+
+  // Live standalone plain-HTML website demo showing zero-API-key integration
+  app.get('/demo-store.html', (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(buildDemoStoreHtml(merchantProfileStore.getProfile()));
+  });
+
+  // Default merchant payout profile synced from console (used automatically by zero-key embeds)
+  app.get('/api/gateway/merchant-profile', (_req, res) => {
+    const profile = merchantProfileStore.getProfile();
+    res.json({
+      merchantName: profile.merchantName,
+      merchantSupportEmail: profile.merchantSupportEmail,
+      accentColor: profile.accentColor,
+      currency: profile.currency,
+      merchantVpa: profile.merchantVpa,
+      payoutAccountName: profile.payoutAccountName,
+      payoutBankName: profile.payoutBankName,
+      payoutAccountNumber: profile.payoutAccountNumber,
+      payoutIfscOrSwift: profile.payoutIfscOrSwift,
+      updatedAt: profile.updatedAt,
+    });
+  });
+
+  app.post('/api/gateway/merchant-profile', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const body = req.body ?? {};
+    const webhookUrl = typeof body.webhookUrl === 'string' ? body.webhookUrl.trim() : '';
+    if (webhookUrl) {
+      const check = validateWebhookUrlSafe(webhookUrl);
+      if (!check.valid) {
+        res.status(400).json({ error: check.reason || 'Webhook URL blocked by security policy.' });
+        return;
+      }
+    }
+    const updated = merchantProfileStore.updateProfile({
+      merchantName: typeof body.merchantName === 'string' ? body.merchantName : undefined,
+      merchantSupportEmail:
+        typeof body.merchantSupportEmail === 'string' ? body.merchantSupportEmail : undefined,
+      accentColor: typeof body.accentColor === 'string' ? body.accentColor : undefined,
+      currency:
+        body.currency === 'USD' || body.currency === 'EUR' || body.currency === 'INR'
+          ? body.currency
+          : undefined,
+      merchantVpa: typeof body.merchantVpa === 'string' ? body.merchantVpa : undefined,
+      payoutAccountName:
+        typeof body.payoutAccountName === 'string' ? body.payoutAccountName : undefined,
+      payoutBankName: typeof body.payoutBankName === 'string' ? body.payoutBankName : undefined,
+      payoutAccountNumber:
+        typeof body.payoutAccountNumber === 'string' ? body.payoutAccountNumber : undefined,
+      payoutIfscOrSwift:
+        typeof body.payoutIfscOrSwift === 'string' ? body.payoutIfscOrSwift : undefined,
+      webhookUrl: typeof body.webhookUrl === 'string' ? webhookUrl : undefined,
+    });
+    res.json({ ok: true, profile: updated });
   });
 
   // Same-origin console session bootstrap (never emits wildcard CORS)
@@ -281,6 +352,7 @@ async function startServer() {
       status: 'ok',
       license: 'MIT',
       openSource: true,
+      zeroKeyCheckout: true,
       timestamp: new Date().toISOString(),
     });
   });
@@ -289,7 +361,11 @@ async function startServer() {
   // PUBLIC OPEN-SOURCE REST API v1 — REAL PAYMENT SESSIONS & VERIFICATION
   // =========================================================================
 
-  // CORS preflight for unauthenticated public buyer endpoints only
+  // CORS preflight for unauthenticated public buyer & zero-key checkout endpoints only
+  app.options('/api/v1/public/checkout', (_req, res) => {
+    setPublicNoCredentialsCors(res);
+    res.status(204).end();
+  });
   app.options('/api/v1/sessions/:sessionId', (_req, res) => {
     setPublicNoCredentialsCors(res);
     res.status(204).end();
@@ -297,6 +373,35 @@ async function startServer() {
   app.options('/api/v1/sessions/:sessionId/submit-utr', (_req, res) => {
     setPublicNoCredentialsCors(res);
     res.status(204).end();
+  });
+
+  // ZERO-API-KEY Public Checkout Creation:
+  // Allows ANY website, static HTML page, React/Vue app, or mobile WebView to start a real
+  // server-verified checkout session with zero API keys and zero backend code.
+  // Security: Rate-limited per IP, validates all inputs, never accepts caller webhook URLs,
+  // and payment confirmation still requires real bank alert match or merchant console approval.
+  app.post('/api/v1/public/checkout', async (req, res) => {
+    setPublicNoCredentialsCors(res);
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const rate = publicCheckoutLimiter.allow(clientIp);
+    if (!rate.allowed) {
+      res.status(429).json({ error: 'Too many checkout requests. Please wait a minute and retry.' });
+      return;
+    }
+
+    const sanitized = sanitizePublicCheckoutInput(
+      (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>,
+      merchantProfileStore.getProfile()
+    );
+    if (!sanitized.ok) {
+      res.status(400).json({ error: sanitized.error });
+      return;
+    }
+
+    const session = verificationStore.createSession(sanitized.data);
+    const origin = getRequestOrigin(req);
+    const publicPayload = await buildPublicSessionPayload(session, origin);
+    res.status(201).json(publicPayload);
   });
 
   // Create a tamper-proof server payment session (called by any website/app backend or merchant console)

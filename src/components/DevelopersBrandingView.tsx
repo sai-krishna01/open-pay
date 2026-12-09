@@ -1,15 +1,16 @@
 import { useState } from 'react';
-import { Check, CheckCircle2, Copy, KeyRound, Play, RefreshCw, Send, ShieldCheck, XCircle } from 'lucide-react';
-import { merchantApiFetch, type LiveServerSessionSummary } from '../lib/consoleApi';
+import { Check, CheckCircle2, Copy, KeyRound, RefreshCw, Send, ShieldCheck, XCircle } from 'lucide-react';
 import { validateWebhookUrlSafe } from '../lib/securityEngine';
 import type { Currency, MerchantConfig, PaymentMethod, WebhookDelivery } from '../types/gateway';
 import { formatShortDate, methodLabel } from './StatusText';
+import { ZeroKeyIntegrationSection } from './ZeroKeyIntegrationSection';
 
 interface DevelopersBrandingViewProps {
   config: MerchantConfig;
   webhooks: WebhookDelivery[];
   onSaveConfig: (next: MerchantConfig) => Promise<void>;
   onRecordWebhook: (delivery: WebhookDelivery) => Promise<void>;
+  onServerSessionsChanged?: () => void;
 }
 
 const ALL_METHODS: PaymentMethod[] = ['CARD', 'UPI', 'NETBANKING', 'WALLET', 'COD'];
@@ -20,6 +21,7 @@ export function DevelopersBrandingView({
   webhooks,
   onSaveConfig,
   onRecordWebhook,
+  onServerSessionsChanged,
 }: DevelopersBrandingViewProps) {
   const [brandName, setBrandName] = useState(config.brandName);
   const [supportEmail, setSupportEmail] = useState(config.supportEmail);
@@ -43,11 +45,6 @@ export function DevelopersBrandingView({
   const [verifyTimestamp, setVerifyTimestamp] = useState('');
   const [verifySignature, setVerifySignature] = useState('');
   const [verifyResult, setVerifyResult] = useState<'IDLE' | 'VALID' | 'INVALID'>('IDLE');
-
-  // Integration snippet tab & live embedded SDK test
-  const [snippetTab, setSnippetTab] = useState<'embed' | 'api' | 'webhook' | 'bridge'>('embed');
-  const [launchingEmbed, setLaunchingEmbed] = useState(false);
-  const [embedStatus, setEmbedStatus] = useState('');
 
   function toggleMethod(method: PaymentMethod) {
     setEnabledMethods((prev) => {
@@ -192,154 +189,26 @@ export function DevelopersBrandingView({
     window.setTimeout(() => setCopiedKey(''), 1800);
   }
 
-  const liveOrigin =
-    typeof window !== 'undefined' && window.location.origin
-      ? window.location.origin
-      : 'https://your-gateway-host';
-
-  async function handleTestEmbeddedWidget() {
-    setLaunchingEmbed(true);
-    setEmbedStatus('');
-    try {
-      // 1. Create a real server checkout session via Open-Source API v1
-      const res = await merchantApiFetch('/api/v1/sessions', {
-        method: 'POST',
-        body: JSON.stringify({
-          amount: 499,
-          currency,
-          description: `${brandName} SDK Widget Test`,
-          merchantName: brandName,
-          merchantSupportEmail: supportEmail,
-          accentColor,
-          merchantVpa: upiVpa || config.upiVpa,
-          payoutAccountName: config.payoutAccountName,
-          payoutBankName: config.payoutBankName,
-          payoutAccountNumber: config.payoutAccountNumber,
-          payoutIfscOrSwift: config.payoutIfscOrSwift,
-          webhookUrl,
-        }),
-      });
-      const session = (await res.json()) as LiveServerSessionSummary & { error?: string };
-      if (!res.ok || !session.id) {
-        setEmbedStatus(session.error || 'Could not initialize SDK test session.');
-        return;
-      }
-
-      // 2. Dynamically load the real /sdk/aegispay.js script if not loaded yet
-      await new Promise<void>((resolve, reject) => {
-        const win = window as unknown as {
-          AegisPay?: {
-            openCheckout: (opts: {
-              sessionId: string;
-              onSuccess?: (receipt: { orderId?: string; utr?: string }) => void;
-              onClose?: () => void;
-            }) => void;
-          };
-        };
-        if (win.AegisPay) {
-          resolve();
-          return;
-        }
-        const script = document.createElement('script');
-        script.src = '/sdk/aegispay.js';
-        script.async = true;
-        script.onload = () => resolve();
-        script.onerror = () => reject(new Error('Failed to load /sdk/aegispay.js'));
-        document.head.appendChild(script);
-      });
-
-      const win = window as unknown as {
-        AegisPay?: {
-          openCheckout: (opts: {
-            sessionId: string;
-            onSuccess?: (receipt: { orderId?: string; utr?: string }) => void;
-            onClose?: () => void;
-          }) => void;
-        };
-      };
-      win.AegisPay?.openCheckout({
-        sessionId: session.id,
-        onSuccess: (receipt) => {
-          setEmbedStatus(
-            `SDK onSuccess callback fired! Order ${receipt.orderId || session.orderId} confirmed (UTR: ${receipt.utr || 'verified'}).`
-          );
-        },
-        onClose: () => {
-          setEmbedStatus((prev) => prev || `Embedded checkout closed for session ${session.id}.`);
-        },
-      });
-    } catch {
-      setEmbedStatus('Could not load embedded checkout script.');
-    } finally {
-      setLaunchingEmbed(false);
-    }
-  }
-
-  const codeSnippets: Record<'embed' | 'api' | 'webhook' | 'bridge', string> = {
-    embed: `<!-- Drop into any website, React/Next.js app, WordPress, or mobile WebView (MIT Open Source) -->
-<div id="pay-button"></div>
-<script src="${liveOrigin}/sdk/aegispay.js"></script>
-<script>
-  AegisPay.renderPayButton('#pay-button', {
-    label: 'Pay ₹1,499 with ${brandName}',
-    accentColor: '${accentColor}',
-    // Call your backend endpoint which calls POST ${liveOrigin}/api/v1/sessions
-    getSessionId: async () => {
-      const res = await fetch('/api/create-order', { method: 'POST' });
-      const data = await res.json();
-      return data.sessionId;
-    },
-    onSuccess: (receipt) => {
-      console.log('Real payment verified!', receipt.orderId, receipt.utr);
-    }
-  });
-</script>`,
-    api: `# Create a tamper-proof server checkout session from ANY backend (Node, Python, PHP, Go)
-curl -X POST ${liveOrigin}/api/v1/sessions \\
-  -H "Authorization: Bearer YOUR_GATEWAY_API_KEY" \\
-  -H "Content-Type: application/json" \\
-  -d '{
-    "orderId": "ORD_1001",
-    "amount": 1499,
-    "currency": "${currency}",
-    "description": "Pro Subscription",
-    "merchantName": "${brandName}",
-    "merchantVpa": "${upiVpa || config.upiVpa}",
-    "webhookUrl": "${webhookUrl || 'https://api.yourwebsite.com/webhooks/aegispay'}",
-    "returnUrl": "https://yourwebsite.com/thank-you"
-  }'
-
-# Poll live verification status from any app or server:
-curl ${liveOrigin}/api/v1/sessions/cs_YOUR_SESSION_ID`,
-    webhook: `import crypto from 'node:crypto';
-
-// Verify real outbound HMAC-SHA256 payment.confirmed webhooks on your backend
-export function verifyAegisWebhook(rawBody, timestamp, headerSig, secret) {
-  const expected = 'sha256=' + crypto
-    .createHmac('sha256', secret)
-    .update(\`\${timestamp}.\${rawBody}\`)
-    .digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(headerSig), Buffer.from(expected));
-}`,
-    bridge: `# Forward real Bank Credit SMS / Email alerts (Android SMS Forwarder / Tasker / MacroDroid)
-curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
-  -H "X-AegisPay-Bridge-Secret: YOUR_BANK_BRIDGE_SECRET" \\
-  -H "Content-Type: application/json" \\
-  -d '{
-    "rawText": "Rs. 1,499.00 credited to a/c XX2041 via UPI Ref No 434298765432"
-  }'`,
-  };
-
   return (
     <div className="space-y-8">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight text-slate-900 text-balance">
-          Developers & Branding
+          Developers &amp; Zero-Key Integration
         </h1>
         <p className="mt-1 text-sm text-slate-600">
-          Customize white-label checkout branding, toggle payment rails, rotate API credentials, and verify HMAC-SHA256 webhooks.
+          Add AegisPay to any website, store, or mobile app without API keys, customize checkout branding, and optionally verify HMAC-SHA256 webhooks.
         </p>
       </div>
+
+      {/* Primary Zero-API-Key Universal Integration Builder */}
+      <ZeroKeyIntegrationSection
+        config={config}
+        brandName={brandName}
+        accentColor={accentColor}
+        currency={currency}
+        upiVpa={upiVpa}
+        onServerSessionsChanged={onServerSessionsChanged}
+      />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* White-Label Branding & Payment Rails */}
@@ -515,7 +384,12 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <div className="flex items-center gap-2">
                 <KeyRound className="w-4 h-4 text-slate-700" aria-hidden="true" />
-                <h2 className="text-base font-semibold text-slate-900">API Credentials</h2>
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900">Optional Backend API Keys</h2>
+                  <p className="text-[11px] text-slate-500">
+                    Not required for websites or apps using the Zero-Key SDK above.
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
@@ -668,72 +542,6 @@ curl -X POST ${liveOrigin}/api/v1/bank-alerts/ingest \\
           </section>
         </div>
       </div>
-
-      {/* Open-Source SDK & Universal Website Integration */}
-      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              Open-Source Website SDK &amp; REST API (MIT License)
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Drop <code className="font-mono text-slate-700">/sdk/aegispay.js</code> into any website or app, or self-host this gateway on your own server.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={launchingEmbed}
-              onClick={() => void handleTestEmbeddedWidget()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
-            >
-              <Play className="w-3 h-3" aria-hidden="true" />
-              {launchingEmbed ? 'Opening Widget...' : 'Test Embedded Checkout Modal'}
-            </button>
-            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-              {(
-                [
-                  { id: 'embed', label: 'Website SDK' },
-                  { id: 'api', label: 'REST API v1' },
-                  { id: 'webhook', label: 'HMAC Webhook' },
-                  { id: 'bridge', label: 'Bank SMS Bridge' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setSnippetTab(tab.id)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    snippetTab === tab.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={() => copyText(codeSnippets[snippetTab], 'snippet')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
-            >
-              {copiedKey === 'snippet' ? (
-                <Check className="w-3.5 h-3.5 text-emerald-600" />
-              ) : (
-                <Copy className="w-3.5 h-3.5" />
-              )}
-              Copy
-            </button>
-          </div>
-        </div>
-        {embedStatus && (
-          <div className="px-6 py-2.5 bg-emerald-50 border-b border-emerald-200 text-xs font-medium text-emerald-800">
-            {embedStatus}
-          </div>
-        )}
-        <pre className="p-5 bg-slate-950 text-slate-100 text-xs font-mono overflow-x-auto leading-relaxed">
-          <code>{codeSnippets[snippetTab]}</code>
-        </pre>
-      </section>
 
       {/* Signed Webhook Outbox Log */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">

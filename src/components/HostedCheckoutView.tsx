@@ -15,6 +15,7 @@ import {
   Truck,
   Wallet,
 } from 'lucide-react';
+import { merchantApiFetch } from '../lib/consoleApi';
 import {
   detectCardNetwork,
   extractBin,
@@ -54,6 +55,7 @@ interface HostedCheckoutViewProps {
   standaloneMode?: boolean;
   initialSession?: PaymentLinkPayload | null;
   onExitStandalone?: () => void;
+  onServerSessionsChanged?: () => void;
 }
 
 const NETBANKING_BANKS = [
@@ -84,6 +86,7 @@ export function HostedCheckoutView({
   standaloneMode = false,
   initialSession = null,
   onExitStandalone,
+  onServerSessionsChanged,
 }: HostedCheckoutViewProps) {
   const [draft, setDraft] = useState<CheckoutSessionDraft>(() =>
     initialSession
@@ -139,9 +142,11 @@ export function HostedCheckoutView({
     setSessionSecondsLeft(480);
   }, [initialSession, standaloneMode]);
 
-  // Card inputs
+  // Card inputs (pre-filled with standard Visa test card in console sandbox mode only)
   const [cardHolder, setCardHolder] = useState(initialSession?.customerName || 'Vikram Sharma');
-  const [cardNumber, setCardNumber] = useState('');
+  const [cardNumber, setCardNumber] = useState(() =>
+    standaloneMode ? '' : '4242 4242 4242 4242'
+  );
   const [cardExpiry, setCardExpiry] = useState('12/29');
   const [cardCvc, setCardCvc] = useState('842');
 
@@ -178,6 +183,8 @@ export function HostedCheckoutView({
   const [otpInput, setOtpInput] = useState('');
   const [otpError, setOtpError] = useState('');
   const [completedTx, setCompletedTx] = useState<TransactionRecord | null>(null);
+  const [simulatingBankSms, setSimulatingBankSms] = useState(false);
+  const [bankSmsNotice, setBankSmsNotice] = useState('');
 
   // Keep selected method valid when merchant toggles methods
   useEffect(() => {
@@ -194,6 +201,49 @@ export function HostedCheckoutView({
     }, 1000);
     return () => window.clearInterval(id);
   }, [completedTx]);
+
+  // Live auto-polling when a server-verified UPI / Bank Transfer receipt is awaiting confirmation
+  useEffect(() => {
+    if (!completedTx || completedTx.status !== 'INITIATED' || !completedTx.id.startsWith('cs_')) {
+      return;
+    }
+    const sessionId = completedTx.id;
+    const id = window.setInterval(async () => {
+      try {
+        const res = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+        if (!res.ok) return;
+        const data = (await res.json()) as { status?: string; verifiedBy?: string };
+        if (data.status === 'CONFIRMED') {
+          setCompletedTx((prev) =>
+            prev && prev.id === sessionId
+              ? {
+                  ...prev,
+                  status: 'CAPTURED',
+                  webhookStatus: 'DELIVERED',
+                  updatedAt: new Date().toISOString(),
+                }
+              : prev
+          );
+          setBankSmsNotice(
+            data.verifiedBy === 'BANK_ALERT_MATCH'
+              ? 'Confirmed automatically via matching Bank Credit Alert!'
+              : 'Confirmed by merchant bank verification.'
+          );
+          onServerSessionsChanged?.();
+        } else if (data.status === 'REJECTED') {
+          setCompletedTx((prev) =>
+            prev && prev.id === sessionId
+              ? { ...prev, status: 'FAILED', updatedAt: new Date().toISOString() }
+              : prev
+          );
+          onServerSessionsChanged?.();
+        }
+      } catch {
+        // Ignore transient poll error
+      }
+    }, 2500);
+    return () => window.clearInterval(id);
+  }, [completedTx?.id, completedTx?.status, onServerSessionsChanged]);
 
   // Fetch genuine scannable UPI QR whenever UPI tab is active or amount/order changes
   useEffect(() => {
@@ -294,6 +344,7 @@ export function HostedCheckoutView({
     setOtpInput('');
     setUpiUtr('');
     setBankTransferUtr('');
+    setBankSmsNotice('');
   }
 
   function formatTimer(totalSec: number): string {
@@ -537,13 +588,14 @@ export function HostedCheckoutView({
     }
 
     setSubmitting(true);
+    setBankSmsNotice('');
     try {
       const risk = liveRiskPreview;
       const now = new Date().toISOString();
-      const txId = `tx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      let txId = `tx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 
       const isBlocked = risk.decision === 'BLOCK';
-      const requiresManualBankCheck =
+      let requiresManualBankCheck =
         !isBlocked &&
         config.upiVerificationMode === 'MANUAL_REVIEW' &&
         (selectedMethod === 'UPI' || isDirectBank);
@@ -551,16 +603,90 @@ export function HostedCheckoutView({
       let instrumentSummary = '';
       let utr = '';
       let tokenId = '';
+      let serverAutoConfirmed = false;
+
+      // Register real UPI / Direct Bank Transfer UTRs against the server anti-replay verification engine
+      if (!isBlocked && (selectedMethod === 'UPI' || isDirectBank)) {
+        const submittedUtrClean = (
+          selectedMethod === 'UPI' ? upiUtr : bankTransferUtr
+        )
+          .trim()
+          .toUpperCase();
+        const createRes = await fetch('/api/v1/public/checkout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            orderId: draft.orderId,
+            amount: Number(draft.amount),
+            currency: draft.currency,
+            description: draft.description,
+            merchantName: config.brandName,
+            upiId: config.upiVpa,
+            payoutAccountName: config.payoutAccountName,
+            payoutBankName: config.payoutBankName,
+            payoutAccountNumber: config.payoutAccountNumber,
+            payoutIfscOrSwift: config.payoutIfscOrSwift,
+            customerName: customer.name,
+            customerEmail: customer.email,
+          }),
+        });
+        const createdSession = (await createRes.json()) as { id?: string; error?: string };
+        if (!createRes.ok || !createdSession.id) {
+          setFormError(createdSession.error || 'Could not initialize server verification session.');
+          return;
+        }
+
+        const submitRes = await fetch(
+          `/api/v1/sessions/${encodeURIComponent(createdSession.id)}/submit-utr`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              utr: submittedUtrClean,
+              rail: isDirectBank ? 'BANK_TRANSFER' : 'UPI',
+              payerVpa: upiPayerVpa.trim(),
+              customerName: customer.name,
+              customerEmail: customer.email,
+            }),
+          }
+        );
+        const submitData = (await submitRes.json()) as {
+          id?: string;
+          status?: string;
+          autoConfirmed?: boolean;
+          error?: string;
+        };
+        if (!submitRes.ok) {
+          setFormError(
+            submitData.error || 'UTR validation failed (duplicate or invalid bank reference).'
+          );
+          return;
+        }
+
+        txId = createdSession.id;
+        serverAutoConfirmed = Boolean(submitData.autoConfirmed || submitData.status === 'CONFIRMED');
+        if (serverAutoConfirmed) {
+          requiresManualBankCheck = false;
+          setBankSmsNotice('Automatically matched against an existing incoming Bank Credit Alert!');
+        } else if (config.upiVerificationMode === 'AUTO_CAPTURE' && !standaloneMode) {
+          // In sandbox instant-capture mode, also confirm the server session so status stays consistent
+          await merchantApiFetch(`/api/v1/sessions/${encodeURIComponent(createdSession.id)}/confirm`, {
+            method: 'POST',
+            body: JSON.stringify({ utr: submittedUtrClean }),
+          });
+        }
+        onServerSessionsChanged?.();
+      }
 
       if (selectedMethod === 'UPI') {
         instrumentSummary = `UPI QR · ${upiPayerVpa.trim() || config.upiVpa}`;
         utr = isBlocked ? '' : upiUtr.trim().toUpperCase();
-        tokenId = isBlocked ? '' : `tok_upi_${Math.random().toString(36).slice(2, 10)}`;
+        tokenId = isBlocked ? '' : txId;
       } else if (selectedMethod === 'NETBANKING') {
         if (isDirectBank) {
           instrumentSummary = `Direct Bank Transfer · ${config.payoutBankName || 'Merchant Bank'}`;
           utr = isBlocked ? '' : bankTransferUtr.trim().toUpperCase();
-          tokenId = isBlocked ? '' : `tok_bnk_${Math.random().toString(36).slice(2, 10)}`;
+          tokenId = isBlocked ? '' : txId;
         } else {
           instrumentSummary = `${selectedBank} NetBanking`;
           utr = isBlocked ? '' : `NB${Date.now().toString().slice(-10)}`;
@@ -579,8 +705,8 @@ export function HostedCheckoutView({
       const finalStatus = isBlocked
         ? 'BLOCKED'
         : requiresManualBankCheck
-        ? 'INITIATED'
-        : 'CAPTURED';
+          ? 'INITIATED'
+          : 'CAPTURED';
 
       const txRecord: TransactionRecord = {
         id: txId,
@@ -597,7 +723,9 @@ export function HostedCheckoutView({
         utr,
         riskScore: risk.score,
         riskDecision: risk.decision,
-        riskReasons: risk.reasons,
+        riskReasons: serverAutoConfirmed
+          ? ['Verified automatically via real-time Bank Credit Alert match']
+          : risk.reasons,
         deviceFingerprint: currentFingerprint,
         threeDsStatus: 'NOT_REQUIRED',
         webhookStatus: finalStatus === 'INITIATED' ? 'PENDING' : 'DELIVERED',
@@ -609,6 +737,44 @@ export function HostedCheckoutView({
       setCompletedTx(txRecord);
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleSimulateBankSmsForReceipt() {
+    if (!completedTx || !completedTx.utr) return;
+    setSimulatingBankSms(true);
+    setBankSmsNotice('');
+    try {
+      const prefix =
+        completedTx.currency === 'USD'
+          ? 'USD '
+          : completedTx.currency === 'EUR'
+            ? 'EUR '
+            : 'Rs. ';
+      const res = await merchantApiFetch('/api/v1/bank-alerts/ingest', {
+        method: 'POST',
+        body: JSON.stringify({
+          rawText: `${prefix}${completedTx.amount.toFixed(2)} credited to a/c XX2041 via UPI Ref No ${completedTx.utr}`,
+        }),
+      });
+      const data = (await res.json()) as { matched?: boolean; error?: string };
+      if (!res.ok) {
+        setBankSmsNotice(data.error || 'Could not ingest test bank alert.');
+        return;
+      }
+      if (data.matched) {
+        setCompletedTx((prev) =>
+          prev
+            ? { ...prev, status: 'CAPTURED', webhookStatus: 'DELIVERED', updatedAt: new Date().toISOString() }
+            : prev
+        );
+        setBankSmsNotice(
+          `Bank credit SMS matched (UTR ${completedTx.utr}) — order auto-confirmed!`
+        );
+        onServerSessionsChanged?.();
+      }
+    } finally {
+      setSimulatingBankSms(false);
     }
   }
 
@@ -727,7 +893,23 @@ export function HostedCheckoutView({
               </div>
             )}
 
+            {bankSmsNotice && (
+              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
+                {bankSmsNotice}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-3">
+              {completedTx.status === 'INITIATED' && !standaloneMode && completedTx.id.startsWith('cs_') && (
+                <button
+                  type="button"
+                  disabled={simulatingBankSms}
+                  onClick={() => void handleSimulateBankSmsForReceipt()}
+                  className="px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-50 transition-colors"
+                >
+                  {simulatingBankSms ? 'Matching Bank SMS...' : 'Simulate Matching Bank SMS'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => resetSession()}
@@ -779,9 +961,20 @@ export function HostedCheckoutView({
             </div>
 
             <div>
-              <label htmlFor="threeds-otp-input" className="block text-xs font-medium text-slate-700 mb-1.5">
-                One-Time Verification Code (6 digits)
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label htmlFor="threeds-otp-input" className="text-xs font-medium text-slate-700">
+                  One-Time Verification Code (6 digits)
+                </label>
+                {!standaloneMode && (
+                  <button
+                    type="button"
+                    onClick={() => setOtpInput(pending3ds.demoOtpHint)}
+                    className="text-xs font-medium text-blue-700 hover:underline"
+                  >
+                    Fill Test OTP ({pending3ds.demoOtpHint})
+                  </button>
+                )}
+              </div>
               <input
                 id="threeds-otp-input"
                 type="text"
@@ -1458,6 +1651,16 @@ export function HostedCheckoutView({
           <button
             type="button"
             onClick={() => {
+              resetSession({ amount: 1200, description: 'Starter Plan · Instant Card' }, 'CARD');
+              setCardNumber('4242 4242 4242 4242');
+            }}
+            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+          >
+            Preset: Instant Card
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               resetSession({ amount: 4999, description: 'Pro Plan · 3DS Card Flow' }, 'CARD');
               setCardNumber('4242 4242 4242 4242');
             }}
@@ -1468,7 +1671,7 @@ export function HostedCheckoutView({
           <button
             type="button"
             onClick={() => {
-              resetSession({ amount: 1250, description: 'UPI QR Instant Checkout' }, 'UPI');
+              resetSession({ amount: 1250, description: 'UPI QR Verified Checkout' }, 'UPI');
             }}
             className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
           >

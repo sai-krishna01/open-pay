@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -6,11 +7,19 @@ import {
   isSameOriginBrowserRequest,
 } from './authGuard';
 
+function randomTestValue(byteLength = 16): string {
+  return crypto.randomBytes(byteLength).toString('hex');
+}
+
 test('console bootstrap payload never exposes tokens, API keys, or secret strings', () => {
+  const sampleApiCredential = randomTestValue(16);
+  const sampleBridgeCredential = randomTestValue(16);
+  const sampleWebhookCredential = randomTestValue(16);
+
   const payload = buildConsoleBootstrapPayload({
-    envApiKey: 'dummy-merchant-bearer-value-2026',
-    envBridgeSecret: 'dummy-bridge-header-value-2026',
-    envWebhookSecret: 'dummy-hmac-signing-value-16chars',
+    envApiKey: sampleApiCredential,
+    envBridgeSecret: sampleBridgeCredential,
+    envWebhookSecret: sampleWebhookCredential,
     gatewayOrigin: 'https://pay.example.com',
   });
 
@@ -20,15 +29,18 @@ test('console bootstrap payload never exposes tokens, API keys, or secret string
   assert.equal(payload.webhookSecretConfigured, true);
   assert.equal(payload.zeroKeyCheckoutEnabled, true);
   assert.equal('consoleToken' in (payload as unknown as Record<string, unknown>), false);
-  assert.equal(serialized.includes('dummy-merchant-bearer'), false);
-  assert.equal(serialized.includes('dummy-bridge-header'), false);
-  assert.equal(serialized.includes('dummy-hmac-signing'), false);
+  assert.equal(serialized.includes(sampleApiCredential), false);
+  assert.equal(serialized.includes(sampleBridgeCredential), false);
+  assert.equal(serialized.includes(sampleWebhookCredential), false);
 });
 
 test('when GATEWAY_API_KEY is configured, same-origin headers alone cannot bypass auth', () => {
+  const expectedBearer = randomTestValue(16);
+  const wrongBearer = randomTestValue(16);
+  const expectedBridge = randomTestValue(16);
   const cfg = {
-    envApiKey: 'prod_secret_api_key_xyz',
-    envBridgeSecret: 'prod_bridge_secret_xyz',
+    envApiKey: expectedBearer,
+    envBridgeSecret: expectedBridge,
     allowBridgeSecret: false,
   };
 
@@ -51,7 +63,7 @@ test('when GATEWAY_API_KEY is configured, same-origin headers alone cannot bypas
     evaluateMerchantAuthorization(
       {
         host: 'pay.example.com',
-        authorization: 'Bearer wrong_key',
+        authorization: `Bearer ${wrongBearer}`,
       },
       cfg
     ),
@@ -63,7 +75,7 @@ test('when GATEWAY_API_KEY is configured, same-origin headers alone cannot bypas
     evaluateMerchantAuthorization(
       {
         host: 'pay.example.com',
-        authorization: 'Bearer prod_secret_api_key_xyz',
+        authorization: `Bearer ${expectedBearer}`,
       },
       cfg
     ),
@@ -75,7 +87,7 @@ test('when GATEWAY_API_KEY is configured, same-origin headers alone cannot bypas
     evaluateMerchantAuthorization(
       {
         host: 'pay.example.com',
-        'x-aegispay-bridge-secret': 'prod_bridge_secret_xyz',
+        'x-aegispay-bridge-secret': expectedBridge,
       },
       cfg
     ),
@@ -85,7 +97,7 @@ test('when GATEWAY_API_KEY is configured, same-origin headers alone cannot bypas
     evaluateMerchantAuthorization(
       {
         host: 'pay.example.com',
-        'x-aegispay-bridge-secret': 'prod_bridge_secret_xyz',
+        'x-aegispay-bridge-secret': expectedBridge,
       },
       { ...cfg, allowBridgeSecret: true }
     ),

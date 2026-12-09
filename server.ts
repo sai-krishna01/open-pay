@@ -319,12 +319,34 @@ async function startServer() {
     );
   });
 
-  // Optional lazy Cloud Sync config (merchant-only, same-origin, never bundled into static JS or GitHub)
+  // Optional lazy Cloud Sync config (merchant-only, same-origin; reads from server env vars or local gitignored file)
   app.get('/api/gateway/cloud-sync-config', (req, res) => {
     if (!isAuthorizedMerchantRequest(req)) {
       res.status(401).json({ enabled: false, error: 'Unauthorized.' });
       return;
     }
+
+    const envProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
+    const envAppId = (process.env.FIREBASE_APP_ID || '').trim();
+    const envApiKey = (process.env.FIREBASE_API_KEY || '').trim();
+    const envAuthDomain = (process.env.FIREBASE_AUTH_DOMAIN || '').trim();
+    const envDatabaseId = (process.env.FIREBASE_DATABASE_ID || '').trim();
+    if (envProjectId && envAppId && envApiKey && envAuthDomain && envDatabaseId) {
+      res.json({
+        enabled: true,
+        config: {
+          projectId: envProjectId,
+          appId: envAppId,
+          apiKey: envApiKey,
+          authDomain: envAuthDomain,
+          firestoreDatabaseId: envDatabaseId,
+          storageBucket: (process.env.FIREBASE_STORAGE_BUCKET || '').trim(),
+          messagingSenderId: (process.env.FIREBASE_MESSAGING_SENDER_ID || '').trim(),
+        },
+      });
+      return;
+    }
+
     const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
     if (!configPath.startsWith(__dirname + path.sep) || !fs.existsSync(configPath)) {
       res.json({ enabled: false });

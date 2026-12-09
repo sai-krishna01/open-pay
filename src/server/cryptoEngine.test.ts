@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -9,15 +10,15 @@ import {
 } from './cryptoEngine';
 
 test('signWebhookPayload and verifyWebhookSignature use valid HMAC-SHA256', () => {
-  const secret = 'test-webhook-signing-value';
+  const signingValue = crypto.randomBytes(16).toString('hex');
   const payload = JSON.stringify({ event: 'payment.captured', amount: 4999 });
   const ts = 1765290000;
-  const sig = signWebhookPayload(payload, ts, secret);
+  const sig = signWebhookPayload(payload, ts, signingValue);
 
   assert.ok(sig.startsWith('sha256='));
-  assert.equal(verifyWebhookSignature(payload, ts, sig, secret), true);
-  assert.equal(verifyWebhookSignature(payload, ts + 1, sig, secret), false);
-  assert.equal(verifyWebhookSignature(payload, ts, 'sha256=deadbeef', secret), false);
+  assert.equal(verifyWebhookSignature(payload, ts, sig, signingValue), true);
+  assert.equal(verifyWebhookSignature(payload, ts + 1, sig, signingValue), false);
+  assert.equal(verifyWebhookSignature(payload, ts, 'sha256=deadbeef', signingValue), false);
 });
 
 test('tokenizeCardServerSide masks PAN, omits raw digits, and validates card fields', () => {

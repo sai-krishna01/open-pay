@@ -178,7 +178,7 @@ export function HostedCheckoutView({
     maskedCard: string;
     tokenId: string;
     instrumentSummary: string;
-    demoOtpHint: string;
+    demoOtpHint?: string;
   } | null>(null);
   const [otpInput, setOtpInput] = useState('');
   const [otpError, setOtpError] = useState('');
@@ -440,18 +440,25 @@ export function HostedCheckoutView({
       }
 
       const require3ds = risk.decision === 'CHALLENGE_3DS';
-      const tokenRes = await fetch('/api/gateway/tokenize-card', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          cardNumber: cardDigits,
-          expMonth: month,
-          expYear: year,
-          cvc: cardCvc,
-          require3ds,
-          orderId: draft.orderId,
-        }),
+      const tokenizePayload = JSON.stringify({
+        cardNumber: cardDigits,
+        expMonth: month,
+        expYear: year,
+        cvc: cardCvc,
+        require3ds,
+        orderId: draft.orderId,
+        ...(standaloneMode ? {} : { sandboxMode: true }),
       });
+      const tokenRes = standaloneMode
+        ? await fetch('/api/gateway/tokenize-card', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: tokenizePayload,
+          })
+        : await merchantApiFetch('/api/gateway/tokenize-card', {
+            method: 'POST',
+            body: tokenizePayload,
+          });
 
       const tokenJson = (await tokenRes.json()) as {
         error?: string;
@@ -463,7 +470,7 @@ export function HostedCheckoutView({
         authCode?: string;
         threeDsChallenge?: {
           challengeId: string;
-          demoOtpHint: string;
+          demoOtpHint?: string;
         } | null;
       };
 
@@ -951,11 +958,17 @@ export function HostedCheckoutView({
                   <span className="font-mono font-medium">
                     {formatCurrency(draft.amount, draft.currency)}
                   </span>
-                  . Enter the 6-digit issuer OTP below (Sandbox OTP:{' '}
-                  <span className="font-mono font-semibold text-slate-900">
-                    {pending3ds.demoOtpHint}
-                  </span>
-                  ).
+                  . Enter the 6-digit issuer OTP below
+                  {!standaloneMode && pending3ds.demoOtpHint ? (
+                    <>
+                      {' '}(Sandbox OTP:{' '}
+                      <span className="font-mono font-semibold text-slate-900">
+                        {pending3ds.demoOtpHint}
+                      </span>
+                      )
+                    </>
+                  ) : null}
+                  .
                 </p>
               </div>
             </div>
@@ -965,10 +978,10 @@ export function HostedCheckoutView({
                 <label htmlFor="threeds-otp-input" className="text-xs font-medium text-slate-700">
                   One-Time Verification Code (6 digits)
                 </label>
-                {!standaloneMode && (
+                {!standaloneMode && pending3ds.demoOtpHint && (
                   <button
                     type="button"
-                    onClick={() => setOtpInput(pending3ds.demoOtpHint)}
+                    onClick={() => setOtpInput(pending3ds.demoOtpHint || '')}
                     className="text-xs font-medium text-blue-700 hover:underline"
                   >
                     Fill Test OTP ({pending3ds.demoOtpHint})
@@ -982,7 +995,7 @@ export function HostedCheckoutView({
                 maxLength={6}
                 value={otpInput}
                 onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ''))}
-                placeholder="Enter 123456"
+                placeholder="Enter 6-digit OTP"
                 className="w-full h-11 px-4 text-base font-mono tracking-widest border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                 autoFocus
               />

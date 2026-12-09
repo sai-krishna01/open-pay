@@ -1,5 +1,6 @@
-import { useState } from 'react';
-import { Check, CheckCircle2, Copy, KeyRound, RefreshCw, Send, ShieldCheck, XCircle } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { CheckCircle2, Lock, Send, ShieldCheck, XCircle } from 'lucide-react';
+import { getConsoleBootstrap, merchantApiFetch, type ConsoleBootstrapInfo } from '../lib/consoleApi';
 import { validateWebhookUrlSafe } from '../lib/securityEngine';
 import type { Currency, MerchantConfig, PaymentMethod, WebhookDelivery } from '../types/gateway';
 import { formatShortDate, methodLabel } from './StatusText';
@@ -35,9 +36,8 @@ export function DevelopersBrandingView({
   const [saveError, setSaveError] = useState('');
   const [saving, setSaving] = useState(false);
 
-  // API key rotation
-  const [rotatedSecret, setRotatedSecret] = useState('');
-  const [copiedKey, setCopiedKey] = useState('');
+  // Server-side secret vault status (non-secret booleans only — never returns keys or tokens)
+  const [vaultStatus, setVaultStatus] = useState<ConsoleBootstrapInfo | null>(null);
 
   // Webhook testing & HMAC verification
   const [testingWebhook, setTestingWebhook] = useState(false);
@@ -45,6 +45,16 @@ export function DevelopersBrandingView({
   const [verifyTimestamp, setVerifyTimestamp] = useState('');
   const [verifySignature, setVerifySignature] = useState('');
   const [verifyResult, setVerifyResult] = useState<'IDLE' | 'VALID' | 'INVALID'>('IDLE');
+
+  useEffect(() => {
+    let cancelled = false;
+    void getConsoleBootstrap().then((info) => {
+      if (!cancelled) setVaultStatus(info);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   function toggleMethod(method: PaymentMethod) {
     setEnabledMethods((prev) => {
@@ -91,36 +101,18 @@ export function DevelopersBrandingView({
     }
   }
 
-  async function handleRotateKeys() {
-    const res = await fetch('/api/gateway/keys/rotate', { method: 'POST' });
-    if (!res.ok) return;
-    const data = (await res.json()) as {
-      publishableKey: string;
-      secretKey: string;
-      secretKeyHint: string;
-    };
-    setRotatedSecret(data.secretKey);
-    await onSaveConfig({
-      ...config,
-      publishableKey: data.publishableKey,
-      secretKeyHint: data.secretKeyHint,
-      updatedAt: new Date().toISOString(),
-    });
-  }
-
   async function handleSendTestWebhook() {
     setSaveError('');
     const check = validateWebhookUrlSafe(webhookUrl);
     if (!check.valid) {
-      setSaveError(check.reason || 'Webhook endpoint blocked by SSRF policy.');
+      setSaveError(check.reason || 'Webhook endpoint blocked by security policy.');
       return;
     }
 
     setTestingWebhook(true);
     try {
-      const res = await fetch('/api/gateway/webhooks/sign', {
+      const res = await merchantApiFetch('/api/gateway/webhooks/sign', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           endpoint: webhookUrl || 'https://webhooks.aegispay.example/v1/events',
           event: 'payment.captured',
@@ -170,9 +162,8 @@ export function DevelopersBrandingView({
 
   async function handleVerifySignature(e: React.FormEvent) {
     e.preventDefault();
-    const res = await fetch('/api/gateway/webhooks/verify', {
+    const res = await merchantApiFetch('/api/gateway/webhooks/verify', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         payload: verifyPayload,
         timestamp: Number(verifyTimestamp),
@@ -181,12 +172,6 @@ export function DevelopersBrandingView({
     });
     const json = (await res.json()) as { valid?: boolean };
     setVerifyResult(json.valid ? 'VALID' : 'INVALID');
-  }
-
-  function copyText(text: string, id: string) {
-    void navigator.clipboard.writeText(text);
-    setCopiedKey(id);
-    window.setTimeout(() => setCopiedKey(''), 1800);
   }
 
   return (
@@ -347,7 +332,7 @@ export function DevelopersBrandingView({
           {/* Webhook Endpoint */}
           <div>
             <label htmlFor="webhook-url-input" className="block text-xs font-medium text-slate-700 mb-1.5">
-              Webhook Callback URL (HTTPS public endpoint, SSRF protected)
+              Webhook Callback URL (HTTPS public endpoint only)
             </label>
             <input
               id="webhook-url-input"
@@ -377,80 +362,55 @@ export function DevelopersBrandingView({
           </div>
         </form>
 
-        {/* Right Column: API Keys & HMAC Signature Verifier */}
+        {/* Right Column: Server-Only Secret Vault Status & HMAC Signature Verifier */}
         <div className="lg:col-span-5 space-y-6">
-          {/* API Keys */}
-          <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                <KeyRound className="w-4 h-4 text-slate-700" aria-hidden="true" />
-                <div>
-                  <h2 className="text-base font-semibold text-slate-900">Optional Backend API Keys</h2>
-                  <p className="text-[11px] text-slate-500">
-                    Not required for websites or apps using the Zero-Key SDK above.
-                  </p>
-                </div>
+          {/* Server-Side Secret Boundary (Never displays or exposes keys in browser) */}
+          <section
+            aria-label="Server-side secret protection"
+            className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+          >
+            <div className="flex items-center gap-2 pb-3 border-b border-slate-100">
+              <Lock className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">Server-Only Secret Vault</h2>
+                <p className="text-[11px] text-slate-500">
+                  Private keys and signing secrets never leave the server and are never shown in the browser.
+                </p>
               </div>
-              <button
-                type="button"
-                onClick={() => void handleRotateKeys()}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
-              >
-                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                Rotate Keys
-              </button>
             </div>
 
-            <div className="space-y-3">
-              <div>
-                <p className="text-xs font-medium text-slate-500">Publishable Key</p>
-                <div className="mt-1 flex items-center gap-2">
-                  <code className="flex-1 text-xs font-mono text-slate-900 bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 truncate">
-                    {config.publishableKey}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => copyText(config.publishableKey, 'pub')}
-                    aria-label="Copy publishable key"
-                    className="p-2 border border-slate-200 rounded-md hover:bg-slate-50"
-                  >
-                    {copiedKey === 'pub' ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5 text-slate-600" />
-                    )}
-                  </button>
-                </div>
+            <dl className="divide-y divide-slate-100 text-xs">
+              <div className="py-2.5 flex items-center justify-between gap-3">
+                <dt className="text-slate-600">Website &amp; App Checkout</dt>
+                <dd className="font-mono font-medium text-emerald-700">Zero-Key Public SDK</dd>
               </div>
+              <div className="py-2.5 flex items-center justify-between gap-3">
+                <dt className="text-slate-600">Server API Key</dt>
+                <dd className="font-mono text-slate-800">
+                  {vaultStatus?.apiKeyConfigured ? 'Configured in Server Env' : 'Optional (Server Env Only)'}
+                </dd>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-3">
+                <dt className="text-slate-600">Webhook Signing Secret</dt>
+                <dd className="font-mono text-slate-800">
+                  {vaultStatus?.webhookSecretConfigured
+                    ? 'Configured in Server Env'
+                    : 'Ephemeral Server Memory'}
+                </dd>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-3">
+                <dt className="text-slate-600">Bank SMS Bridge Secret</dt>
+                <dd className="font-mono text-slate-800">
+                  {vaultStatus?.bridgeSecretConfigured
+                    ? 'Configured in Server Env'
+                    : 'Optional (Server Env Only)'}
+                </dd>
+              </div>
+            </dl>
 
-              <div>
-                <p className="text-xs font-medium text-slate-500">Secret Key (Stored Hashed)</p>
-                <div className="mt-1 flex items-center gap-2">
-                  <code className="flex-1 text-xs font-mono text-slate-900 bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 truncate">
-                    {rotatedSecret || config.secretKeyHint}
-                  </code>
-                  {rotatedSecret && (
-                    <button
-                      type="button"
-                      onClick={() => copyText(rotatedSecret, 'sec')}
-                      aria-label="Copy newly rotated secret key"
-                      className="p-2 border border-slate-200 rounded-md hover:bg-slate-50"
-                    >
-                      {copiedKey === 'sec' ? (
-                        <Check className="w-3.5 h-3.5 text-emerald-600" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5 text-slate-600" />
-                      )}
-                    </button>
-                  )}
-                </div>
-                {rotatedSecret && (
-                  <p className="mt-1.5 text-xs text-amber-700">
-                    Copy this secret now. Only the masked hint is stored after refresh.
-                  </p>
-                )}
-              </div>
-            </div>
+            <p className="text-[11px] text-slate-500 leading-relaxed pt-1">
+              Manage optional backend secrets strictly through your hosting provider&apos;s environment Secrets panel (never in client code or browser forms).
+            </p>
           </section>
 
           {/* HMAC-SHA256 Webhook Tester & Verifier */}

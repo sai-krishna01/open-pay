@@ -1,10 +1,11 @@
 import type { Currency } from '../types/gateway';
 
 export interface ConsoleBootstrapInfo {
-  consoleToken: string;
   apiKeyConfigured: boolean;
   bridgeSecretConfigured: boolean;
+  webhookSecretConfigured: boolean;
   gatewayOrigin: string;
+  zeroKeyCheckoutEnabled: boolean;
 }
 
 export interface LiveServerSessionSummary {
@@ -56,10 +57,11 @@ export async function getConsoleBootstrap(): Promise<ConsoleBootstrapInfo> {
   const res = await fetch('/api/gateway/console-bootstrap');
   if (!res.ok) {
     return {
-      consoleToken: '',
       apiKeyConfigured: false,
       bridgeSecretConfigured: false,
+      webhookSecretConfigured: false,
       gatewayOrigin: typeof window !== 'undefined' ? window.location.origin : '',
+      zeroKeyCheckoutEnabled: true,
     };
   }
   const data = (await res.json()) as ConsoleBootstrapInfo;
@@ -68,13 +70,9 @@ export async function getConsoleBootstrap(): Promise<ConsoleBootstrapInfo> {
 }
 
 export async function merchantApiFetch(path: string, init?: RequestInit): Promise<Response> {
-  const boot = await getConsoleBootstrap();
   const headers = new Headers(init?.headers || {});
   if (!headers.has('Content-Type') && init?.body) {
     headers.set('Content-Type', 'application/json');
-  }
-  if (boot.consoleToken) {
-    headers.set('X-AegisPay-Console-Token', boot.consoleToken);
   }
   headers.set('X-Requested-With', 'AegisPayConsole');
   return fetch(path, { ...init, headers });

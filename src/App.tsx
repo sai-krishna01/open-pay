@@ -286,9 +286,8 @@ function GatewayConsole() {
 
   async function signAndLogWebhook(tx: TransactionRecord, eventName: string) {
     try {
-      const res = await fetch('/api/gateway/webhooks/sign', {
+      const res = await merchantApiFetch('/api/gateway/webhooks/sign', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           endpoint: config.webhookUrl,
           event: eventName,

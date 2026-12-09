@@ -7,8 +7,12 @@ import { createServer as createViteServer } from 'vite';
 import { buildUpiIntentUri } from './src/lib/paymentEngine';
 import { validateWebhookUrlSafe } from './src/lib/securityEngine';
 import {
+  buildConsoleBootstrapPayload,
+  evaluateMerchantAuthorization,
+  isSameOriginBrowserRequest,
+} from './src/server/authGuard';
+import {
   create3dsChallenge,
-  generateApiKeyPair,
   signWebhookPayload,
   tokenizeCardServerSide,
   verify3dsChallenge,
@@ -30,17 +34,14 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // Server-only secrets from environment (with ephemeral in-memory fallbacks for local self-hosting)
+const ENV_WEBHOOK_SECRET_RAW = (process.env.GATEWAY_WEBHOOK_SECRET || '').trim();
 const WEBHOOK_SIGNING_SECRET =
-  process.env.GATEWAY_WEBHOOK_SECRET && process.env.GATEWAY_WEBHOOK_SECRET.trim().length >= 16
-    ? process.env.GATEWAY_WEBHOOK_SECRET.trim()
+  ENV_WEBHOOK_SECRET_RAW.length >= 16
+    ? ENV_WEBHOOK_SECRET_RAW
     : crypto.randomBytes(32).toString('hex');
 
 const ENV_API_KEY = (process.env.GATEWAY_API_KEY || '').trim();
 const ENV_BRIDGE_SECRET = (process.env.BANK_BRIDGE_SECRET || '').trim();
-
-// Ephemeral same-origin console token so the built-in Merchant Console can manage sessions
-// safely without ever storing hardcoded secrets or exposing wildcard CORS on admin routes.
-const CONSOLE_SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
 
 // Fixed server-confined persistence paths for open-source self-hosted deployments
 const DATA_DIR = path.resolve(__dirname, 'data');
@@ -56,13 +57,7 @@ const verificationStore = new PaymentVerificationStore(SESSIONS_DB_PATH);
 const merchantProfileStore = new MerchantProfileStore(MERCHANT_PROFILE_PATH);
 const publicCheckoutLimiter = new SlidingWindowRateLimiter(30, 60_000);
 
-function timingSafeEqualStr(a: string, b: string): boolean {
-  if (!a || !b) return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
+
 
 function getRequestOrigin(req: Request): string {
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
@@ -89,50 +84,12 @@ function getRequestOrigin(req: Request): string {
   return 'http://localhost:3000';
 }
 
-function isSameOriginBrowserRequest(req: Request): boolean {
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-  if (!host) return false;
-
-  const origin = String(req.headers.origin || '').trim();
-  const referer = String(req.headers.referer || '').trim();
-  const candidate = origin || referer;
-  if (!candidate) return false;
-  try {
-    const parsed = new URL(candidate);
-    return parsed.host.toLowerCase() === host;
-  } catch {
-    return false;
-  }
-}
-
 function isAuthorizedMerchantRequest(req: Request, allowBridgeSecret = false): boolean {
-  const authHeader = String(req.headers.authorization || '').trim();
-  const bearer = authHeader.toLowerCase().startsWith('bearer ')
-    ? authHeader.slice(7).trim()
-    : '';
-  const consoleHeader = String(req.headers['x-aegispay-console-token'] || '').trim();
-  const bridgeHeader = String(req.headers['x-aegispay-bridge-secret'] || '').trim();
-
-  if (consoleHeader && timingSafeEqualStr(consoleHeader, CONSOLE_SESSION_TOKEN)) {
-    return true;
-  }
-  if (ENV_API_KEY && bearer && timingSafeEqualStr(bearer, ENV_API_KEY)) {
-    return true;
-  }
-  if (allowBridgeSecret && ENV_BRIDGE_SECRET && bridgeHeader) {
-    if (timingSafeEqualStr(bridgeHeader, ENV_BRIDGE_SECRET)) {
-      return true;
-    }
-  }
-  // When GATEWAY_API_KEY is not configured yet (open-source dev/preview), allow same-origin console
-  // requests presenting the X-Requested-With header, while still blocking unauthenticated cross-origin callers.
-  if (!ENV_API_KEY && isSameOriginBrowserRequest(req) && req.headers['x-requested-with'] === 'AegisPayConsole') {
-    return true;
-  }
-  return false;
+  return evaluateMerchantAuthorization(req.headers, {
+    envApiKey: ENV_API_KEY,
+    envBridgeSecret: ENV_BRIDGE_SECRET,
+    allowBridgeSecret,
+  });
 }
 
 /**
@@ -261,6 +218,15 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
 
+  // Defensive security headers on all API endpoints (never cache sensitive payloads or leak referers)
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
   // =========================================================================
   // OPEN-SOURCE DROP-IN CHECKOUT SDK (/sdk/aegispay.js) & LIVE DEMO STORE
   // =========================================================================
@@ -278,8 +244,12 @@ async function startServer() {
     res.send(buildDemoStoreHtml(merchantProfileStore.getProfile()));
   });
 
-  // Default merchant payout profile synced from console (used automatically by zero-key embeds)
-  app.get('/api/gateway/merchant-profile', (_req, res) => {
+  // Default merchant payout profile synced from console (authenticated merchant-only read)
+  app.get('/api/gateway/merchant-profile', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
     const profile = merchantProfileStore.getProfile();
     res.json({
       merchantName: profile.merchantName,
@@ -331,19 +301,21 @@ async function startServer() {
     res.json({ ok: true, profile: updated });
   });
 
-  // Same-origin console session bootstrap (never emits wildcard CORS)
+  // Same-origin console status check (strictly non-secret booleans; NEVER returns tokens or keys)
   app.get('/api/gateway/console-bootstrap', (req, res) => {
     const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-    if (secFetchSite !== 'same-origin' && !isSameOriginBrowserRequest(req)) {
+    if (secFetchSite !== 'same-origin' && !isSameOriginBrowserRequest(req.headers)) {
       res.status(403).json({ error: 'Forbidden' });
       return;
     }
-    res.json({
-      consoleToken: CONSOLE_SESSION_TOKEN,
-      apiKeyConfigured: Boolean(ENV_API_KEY),
-      bridgeSecretConfigured: Boolean(ENV_BRIDGE_SECRET),
-      gatewayOrigin: getRequestOrigin(req),
-    });
+    res.json(
+      buildConsoleBootstrapPayload({
+        envApiKey: ENV_API_KEY,
+        envBridgeSecret: ENV_BRIDGE_SECRET,
+        envWebhookSecret: ENV_WEBHOOK_SECRET_RAW,
+        gatewayOrigin: getRequestOrigin(req),
+      })
+    );
   });
 
   // Health check
@@ -618,6 +590,10 @@ async function startServer() {
 
     const challenge = require3ds ? create3dsChallenge(String(orderId || 'ORD_CARD')) : null;
     const authCode = require3ds ? '' : `AUTH${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const allowSandboxOtpHint =
+      process.env.NODE_ENV !== 'production' &&
+      req.body?.sandboxMode === true &&
+      isAuthorizedMerchantRequest(req);
 
     res.json({
       token: result.data,
@@ -626,7 +602,7 @@ async function startServer() {
         ? {
             challengeId: challenge.challengeId,
             expiresAt: challenge.expiresAt,
-            demoOtpHint: '123456',
+            ...(allowSandboxOtpHint ? { demoOtpHint: challenge.demoOtp } : {}),
           }
         : null,
     });
@@ -686,18 +662,12 @@ async function startServer() {
     }
   });
 
-  // Rotate API Key Pair (returns secret once + SHA-256 hint)
-  app.post('/api/gateway/keys/rotate', (_req, res) => {
-    const pair = generateApiKeyPair();
-    res.json({
-      publishableKey: pair.publishableKey,
-      secretKey: pair.secretKey,
-      secretKeyHint: pair.secretKeyHint,
-    });
-  });
-
-  // Sign and Simulate/Validate SSRF-Safe Webhook Dispatch
+  // Sign and Simulate/Validate SSRF-Safe Webhook Dispatch (merchant-only; prevents signature oracle abuse)
   app.post('/api/gateway/webhooks/sign', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
     const { endpoint, event, payload } = req.body ?? {};
     const urlStr = typeof endpoint === 'string' ? endpoint.trim() : '';
     const urlCheck = validateWebhookUrlSafe(urlStr);
@@ -732,8 +702,12 @@ async function startServer() {
     });
   });
 
-  // Verify HMAC-SHA256 Webhook Signature (Timing-Safe)
+  // Verify HMAC-SHA256 Webhook Signature (merchant-only, timing-safe)
   app.post('/api/gateway/webhooks/verify', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ valid: false, error: 'Unauthorized.' });
+      return;
+    }
     const { payload, timestamp, signature } = req.body ?? {};
     if (typeof payload !== 'string' || typeof signature !== 'string') {
       res.status(400).json({ valid: false, error: 'Payload and signature strings are required.' });

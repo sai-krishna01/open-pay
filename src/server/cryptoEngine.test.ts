@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   create3dsChallenge,
-  generateApiKeyPair,
   signWebhookPayload,
   tokenizeCardServerSide,
   verify3dsChallenge,
@@ -10,7 +9,7 @@ import {
 } from './cryptoEngine';
 
 test('signWebhookPayload and verifyWebhookSignature use valid HMAC-SHA256', () => {
-  const secret = 'test_webhook_secret_key';
+  const secret = 'test-webhook-signing-value';
   const payload = JSON.stringify({ event: 'payment.captured', amount: 4999 });
   const ts = 1765290000;
   const sig = signWebhookPayload(payload, ts, secret);
@@ -19,16 +18,6 @@ test('signWebhookPayload and verifyWebhookSignature use valid HMAC-SHA256', () =
   assert.equal(verifyWebhookSignature(payload, ts, sig, secret), true);
   assert.equal(verifyWebhookSignature(payload, ts + 1, sig, secret), false);
   assert.equal(verifyWebhookSignature(payload, ts, 'sha256=deadbeef', secret), false);
-});
-
-test('generateApiKeyPair produces unique publishable and hashed secret keys', () => {
-  const pairA = generateApiKeyPair();
-  const pairB = generateApiKeyPair();
-  assert.ok(pairA.publishableKey.startsWith('pk_live_aegis_'));
-  assert.ok(pairA.secretKey.startsWith('sk_live_aegis_'));
-  assert.ok(pairA.secretKeyHint.startsWith('sk_live_••••'));
-  assert.notEqual(pairA.secretKey, pairB.secretKey);
-  assert.equal(pairA.secretKeyHash.length, 64);
 });
 
 test('tokenizeCardServerSide masks PAN, omits raw digits, and validates card fields', () => {

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
@@ -316,6 +317,47 @@ async function startServer() {
         gatewayOrigin: getRequestOrigin(req),
       })
     );
+  });
+
+  // Optional lazy Cloud Sync config (merchant-only, same-origin, never bundled into static JS or GitHub)
+  app.get('/api/gateway/cloud-sync-config', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ enabled: false, error: 'Unauthorized.' });
+      return;
+    }
+    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (!configPath.startsWith(__dirname + path.sep) || !fs.existsSync(configPath)) {
+      res.json({ enabled: false });
+      return;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+      const projectId = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
+      const appId = typeof parsed.appId === 'string' ? parsed.appId.trim() : '';
+      const apiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '';
+      const authDomain = typeof parsed.authDomain === 'string' ? parsed.authDomain.trim() : '';
+      const firestoreDatabaseId =
+        typeof parsed.firestoreDatabaseId === 'string' ? parsed.firestoreDatabaseId.trim() : '';
+      if (!projectId || !appId || !apiKey || !authDomain || !firestoreDatabaseId) {
+        res.json({ enabled: false });
+        return;
+      }
+      res.json({
+        enabled: true,
+        config: {
+          projectId,
+          appId,
+          apiKey,
+          authDomain,
+          firestoreDatabaseId,
+          storageBucket: typeof parsed.storageBucket === 'string' ? parsed.storageBucket : '',
+          messagingSenderId:
+            typeof parsed.messagingSenderId === 'string' ? parsed.messagingSenderId : '',
+        },
+      });
+    } catch {
+      res.json({ enabled: false });
+    }
   });
 
   // Health check

@@ -18,7 +18,7 @@ import type {
   TransactionRecord,
   WebhookDelivery,
 } from '../types/gateway';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { getFirebaseDb, handleFirestoreError, OperationType } from './firebase';
 import { createDefaultMerchantConfig } from './seedData';
 
 function toIsoString(value: unknown): string {
@@ -39,6 +39,7 @@ export async function loadMerchantCloudState(uid: string, email?: string | null)
   bannedDevices: BannedDevice[];
   webhooks: WebhookDelivery[];
 }> {
+  const db = getFirebaseDb();
   // 1. Load or bootstrap merchant config
   const merchantPath = `merchants/${uid}`;
   let config: MerchantConfig;
@@ -214,6 +215,7 @@ export async function loadMerchantCloudState(uid: string, email?: string | null)
 }
 
 export async function saveMerchantConfigCloud(uid: string, cfg: MerchantConfig): Promise<void> {
+  const db = getFirebaseDb();
   const path = `merchants/${uid}`;
   try {
     await updateDoc(doc(db, 'merchants', uid), {
@@ -251,6 +253,7 @@ export async function saveMerchantConfigCloud(uid: string, cfg: MerchantConfig):
 }
 
 export async function createTransactionCloud(uid: string, tx: TransactionRecord): Promise<void> {
+  const db = getFirebaseDb();
   const path = `transactions/${tx.id}`;
   try {
     await setDoc(doc(db, 'transactions', tx.id), {
@@ -283,6 +286,7 @@ export async function updateTransactionCloud(
   txId: string,
   patch: Partial<Pick<TransactionRecord, 'status' | 'threeDsStatus' | 'utr' | 'webhookStatus'>>
 ): Promise<void> {
+  const db = getFirebaseDb();
   const path = `transactions/${txId}`;
   try {
     await updateDoc(doc(db, 'transactions', txId), {
@@ -295,6 +299,7 @@ export async function updateTransactionCloud(
 }
 
 export async function createBannedDeviceCloud(uid: string, entry: BannedDevice): Promise<void> {
+  const db = getFirebaseDb();
   const path = `bannedDevices/${entry.id}`;
   try {
     await setDoc(doc(db, 'bannedDevices', entry.id), {
@@ -311,6 +316,7 @@ export async function createBannedDeviceCloud(uid: string, entry: BannedDevice):
 }
 
 export async function toggleBannedDeviceCloud(deviceId: string, active: boolean): Promise<void> {
+  const db = getFirebaseDb();
   const path = `bannedDevices/${deviceId}`;
   try {
     await updateDoc(doc(db, 'bannedDevices', deviceId), {
@@ -323,6 +329,7 @@ export async function toggleBannedDeviceCloud(deviceId: string, active: boolean)
 }
 
 export async function deleteBannedDeviceCloud(deviceId: string): Promise<void> {
+  const db = getFirebaseDb();
   const path = `bannedDevices/${deviceId}`;
   try {
     await deleteDoc(doc(db, 'bannedDevices', deviceId));
@@ -332,6 +339,7 @@ export async function deleteBannedDeviceCloud(deviceId: string): Promise<void> {
 }
 
 export async function createWebhookDeliveryCloud(uid: string, item: WebhookDelivery): Promise<void> {
+  const db = getFirebaseDb();
   const path = `webhookDeliveries/${item.id}`;
   try {
     await setDoc(doc(db, 'webhookDeliveries', item.id), {

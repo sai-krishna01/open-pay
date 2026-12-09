@@ -8,9 +8,9 @@ import {
 
 test('console bootstrap payload never exposes tokens, API keys, or secret strings', () => {
   const payload = buildConsoleBootstrapPayload({
-    envApiKey: 'sk_super_secret_prod_key_1234567890',
-    envBridgeSecret: 'bridge_secret_9999999999',
-    envWebhookSecret: 'whsec_1234567890abcdef1234567890',
+    envApiKey: 'dummy-merchant-bearer-value-2026',
+    envBridgeSecret: 'dummy-bridge-header-value-2026',
+    envWebhookSecret: 'dummy-hmac-signing-value-16chars',
     gatewayOrigin: 'https://pay.example.com',
   });
 
@@ -20,9 +20,9 @@ test('console bootstrap payload never exposes tokens, API keys, or secret string
   assert.equal(payload.webhookSecretConfigured, true);
   assert.equal(payload.zeroKeyCheckoutEnabled, true);
   assert.equal('consoleToken' in (payload as unknown as Record<string, unknown>), false);
-  assert.equal(serialized.includes('sk_super_secret'), false);
-  assert.equal(serialized.includes('bridge_secret'), false);
-  assert.equal(serialized.includes('whsec_'), false);
+  assert.equal(serialized.includes('dummy-merchant-bearer'), false);
+  assert.equal(serialized.includes('dummy-bridge-header'), false);
+  assert.equal(serialized.includes('dummy-hmac-signing'), false);
 });
 
 test('when GATEWAY_API_KEY is configured, same-origin headers alone cannot bypass auth', () => {

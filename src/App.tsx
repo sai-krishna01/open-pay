@@ -22,7 +22,13 @@ import { ReceiveMoneyView } from './components/ReceiveMoneyView';
 import { SecurityShieldView } from './components/SecurityShieldView';
 import { TransactionsView } from './components/TransactionsView';
 import { merchantApiFetch, type LiveServerSessionSummary } from './lib/consoleApi';
-import { auth, googleProvider } from './lib/firebase';
+import {
+  ensureFirebaseReady,
+  getFirebaseAuth,
+  googleProvider,
+  hasCloudSyncOptIn,
+  setCloudSyncOptIn,
+} from './lib/firebase';
 import { mergeServerSessionsIntoLedger } from './lib/sessionLedger';
 import {
   createBannedDeviceCloud,
@@ -149,13 +155,29 @@ function GatewayConsole() {
     });
   }, []);
 
-  // Subscribe to Firebase Auth state
+  // Subscribe to Firebase Auth only if the merchant previously enabled Cloud Sync
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
+    if (!hasCloudSyncOptIn()) {
       setAuthReady(true);
+      return;
+    }
+    let cancelled = false;
+    let unsubscribe: (() => void) | null = null;
+    void ensureFirebaseReady().then((services) => {
+      if (cancelled) return;
+      if (!services) {
+        setAuthReady(true);
+        return;
+      }
+      unsubscribe = onAuthStateChanged(services.auth, (firebaseUser) => {
+        setUser(firebaseUser);
+        setAuthReady(true);
+      });
     });
-    return unsubscribe;
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
   }, []);
 
   // Keep standalone & live server checkout synced with browser back/forward navigation
@@ -273,7 +295,17 @@ function GatewayConsole() {
   async function handleGoogleSignIn() {
     setAuthNotice('');
     try {
-      await signInWithPopup(auth, googleProvider);
+      const services = await ensureFirebaseReady();
+      if (!services) {
+        setAuthNotice(
+          'Optional Cloud Sync is not configured on this host. Local server storage remains active.'
+        );
+        return;
+      }
+      const result = await signInWithPopup(services.auth, googleProvider);
+      setCloudSyncOptIn(true);
+      setUser(result.user);
+      setAuthReady(true);
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Sign-in cancelled.';
       setAuthNotice(msg);
@@ -281,7 +313,12 @@ function GatewayConsole() {
   }
 
   async function handleSignOut() {
-    await signOut(auth);
+    setCloudSyncOptIn(false);
+    const activeAuth = getFirebaseAuth();
+    if (activeAuth) {
+      await signOut(activeAuth);
+    }
+    setUser(null);
   }
 
   async function signAndLogWebhook(tx: TransactionRecord, eventName: string) {

@@ -33,20 +33,6 @@ export function verifyWebhookSignature(
   return crypto.timingSafeEqual(a, b);
 }
 
-export function generateApiKeyPair(): {
-  publishableKey: string;
-  secretKey: string;
-  secretKeyHint: string;
-  secretKeyHash: string;
-} {
-  const pubRand = crypto.randomBytes(12).toString('hex');
-  const secRand = crypto.randomBytes(24).toString('hex');
-  const publishableKey = `pk_live_aegis_${pubRand}`;
-  const secretKey = `sk_live_aegis_${secRand}`;
-  const secretKeyHint = `sk_live_••••${secRand.slice(-4)}`;
-  const secretKeyHash = crypto.createHash('sha256').update(secretKey).digest('hex');
-  return { publishableKey, secretKey, secretKeyHint, secretKeyHash };
-}
 
 export interface TokenizedCardResult {
   tokenId: string;

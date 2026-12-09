@@ -1,0 +1,668 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express, { type Request, type Response } from 'express';
+import QRCode from 'qrcode';
+import { createServer as createViteServer } from 'vite';
+import { buildUpiIntentUri } from './src/lib/paymentEngine';
+import { validateWebhookUrlSafe } from './src/lib/securityEngine';
+import {
+  create3dsChallenge,
+  generateApiKeyPair,
+  signWebhookPayload,
+  tokenizeCardServerSide,
+  verify3dsChallenge,
+  verifyWebhookSignature,
+} from './src/server/cryptoEngine';
+import { buildEmbedSdkScript } from './src/server/embedSdk';
+import {
+  PaymentVerificationStore,
+  type ServerCheckoutSession,
+} from './src/server/paymentVerificationEngine';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// Server-only secrets from environment (with ephemeral in-memory fallbacks for local self-hosting)
+const WEBHOOK_SIGNING_SECRET =
+  process.env.GATEWAY_WEBHOOK_SECRET && process.env.GATEWAY_WEBHOOK_SECRET.trim().length >= 16
+    ? process.env.GATEWAY_WEBHOOK_SECRET.trim()
+    : crypto.randomBytes(32).toString('hex');
+
+const ENV_API_KEY = (process.env.GATEWAY_API_KEY || '').trim();
+const ENV_BRIDGE_SECRET = (process.env.BANK_BRIDGE_SECRET || '').trim();
+
+// Ephemeral same-origin console token so the built-in Merchant Console can manage sessions
+// safely without ever storing hardcoded secrets or exposing wildcard CORS on admin routes.
+const CONSOLE_SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
+
+// Fixed server-confined persistence path for open-source self-hosted deployments
+const DATA_DIR = path.resolve(__dirname, 'data');
+const SESSIONS_DB_PATH = path.resolve(DATA_DIR, 'gateway-sessions.json');
+if (!SESSIONS_DB_PATH.startsWith(DATA_DIR + path.sep)) {
+  throw new Error('Invalid persistence path configuration.');
+}
+const verificationStore = new PaymentVerificationStore(SESSIONS_DB_PATH);
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getRequestOrigin(req: Request): string {
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  if (host) {
+    const isLocalHost = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const proto =
+      forwardedProto === 'https' || forwardedProto === 'http'
+        ? forwardedProto
+        : isLocalHost
+          ? 'http'
+          : req.protocol || 'https';
+    return `${proto}://${host}`;
+  }
+  const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (envUrl && /^https?:\/\//i.test(envUrl)) {
+    return envUrl;
+  }
+  return 'http://localhost:3000';
+}
+
+function isSameOriginBrowserRequest(req: Request): boolean {
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!host) return false;
+
+  const origin = String(req.headers.origin || '').trim();
+  const referer = String(req.headers.referer || '').trim();
+  const candidate = origin || referer;
+  if (!candidate) return false;
+  try {
+    const parsed = new URL(candidate);
+    return parsed.host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
+}
+
+function isAuthorizedMerchantRequest(req: Request, allowBridgeSecret = false): boolean {
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearer = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const consoleHeader = String(req.headers['x-aegispay-console-token'] || '').trim();
+  const bridgeHeader = String(req.headers['x-aegispay-bridge-secret'] || '').trim();
+
+  if (consoleHeader && timingSafeEqualStr(consoleHeader, CONSOLE_SESSION_TOKEN)) {
+    return true;
+  }
+  if (ENV_API_KEY && bearer && timingSafeEqualStr(bearer, ENV_API_KEY)) {
+    return true;
+  }
+  if (allowBridgeSecret && ENV_BRIDGE_SECRET && bridgeHeader) {
+    if (timingSafeEqualStr(bridgeHeader, ENV_BRIDGE_SECRET)) {
+      return true;
+    }
+  }
+  // When GATEWAY_API_KEY is not configured yet (open-source dev/preview), allow same-origin console
+  // requests presenting the X-Requested-With header, while still blocking unauthenticated cross-origin callers.
+  if (!ENV_API_KEY && isSameOriginBrowserRequest(req) && req.headers['x-requested-with'] === 'AegisPayConsole') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Customer-safe public projection of a server checkout session (omits internal webhook URLs & alert IDs).
+ */
+async function buildPublicSessionPayload(session: ServerCheckoutSession, origin: string) {
+  let upiUri = '';
+  let upiQrDataUrl = '';
+  if (session.merchantVpa && session.merchantVpa.includes('@')) {
+    upiUri = buildUpiIntentUri({
+      vpa: session.merchantVpa,
+      merchantName: session.merchantName,
+      amount: session.amount,
+      orderId: session.orderId,
+      currency: session.currency,
+    });
+    try {
+      upiQrDataUrl = await QRCode.toDataURL(upiUri, {
+        errorCorrectionLevel: 'M',
+        margin: 2,
+        width: 240,
+        color: { dark: '#0F172A', light: '#FFFFFF' },
+      });
+    } catch {
+      upiQrDataUrl = '';
+    }
+  }
+
+  return {
+    id: session.id,
+    orderId: session.orderId,
+    amount: session.amount,
+    currency: session.currency,
+    description: session.description,
+    merchantName: session.merchantName,
+    merchantSupportEmail: session.merchantSupportEmail,
+    accentColor: session.accentColor,
+    merchantVpa: session.merchantVpa,
+    payoutAccountName: session.payoutAccountName,
+    payoutBankName: session.payoutBankName,
+    payoutAccountNumber: session.payoutAccountNumber,
+    payoutIfscOrSwift: session.payoutIfscOrSwift,
+    customerName: session.customerName,
+    customerEmail: session.customerEmail,
+    returnUrl: session.returnUrl,
+    status: session.status,
+    submittedUtr: session.submittedUtr,
+    submittedRail: session.submittedRail,
+    verifiedBy: session.verifiedBy,
+    verifiedAt: session.verifiedAt,
+    createdAt: session.createdAt,
+    expiresAt: session.expiresAt,
+    checkoutUrl: `${origin}/?session=${encodeURIComponent(session.id)}`,
+    upiUri,
+    upiQrDataUrl,
+  };
+}
+
+/**
+ * Dispatches a real outbound HTTPS POST webhook signed with HMAC-SHA256
+ * after passing strict SSRF URL validation.
+ */
+async function dispatchRealSignedWebhook(
+  session: ServerCheckoutSession,
+  eventName: 'payment.confirmed' | 'payment.rejected'
+): Promise<{ status: 'DELIVERED' | 'FAILED' | 'SKIPPED'; httpCode: number; signature: string }> {
+  const endpoint = session.webhookUrl.trim();
+  const timestampSec = Math.floor(Date.now() / 1000);
+  const deliveryId = `whd_${crypto.randomBytes(6).toString('hex')}`;
+  const body = JSON.stringify({
+    deliveryId,
+    event: eventName,
+    timestamp: timestampSec,
+    sessionId: session.id,
+    orderId: session.orderId,
+    amount: session.amount,
+    currency: session.currency,
+    status: session.status,
+    utr: session.submittedUtr,
+    verifiedBy: session.verifiedBy,
+    verifiedAt: session.verifiedAt,
+  });
+  const signature = signWebhookPayload(body, timestampSec, WEBHOOK_SIGNING_SECRET);
+
+  if (!endpoint) {
+    verificationStore.recordWebhookOutcome(session.id, 'SKIPPED', 0);
+    return { status: 'SKIPPED', httpCode: 0, signature };
+  }
+
+  const safety = validateWebhookUrlSafe(endpoint);
+  if (!safety.valid) {
+    verificationStore.recordWebhookOutcome(session.id, 'FAILED', 0);
+    return { status: 'FAILED', httpCode: 0, signature };
+  }
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'AegisPay-OpenSource-Gateway/1.0',
+        'X-AegisPay-Signature': signature,
+        'X-AegisPay-Timestamp': String(timestampSec),
+        'X-AegisPay-Delivery-Id': deliveryId,
+      },
+      body,
+      signal: AbortSignal.timeout(5000),
+    });
+    const delivered = response.ok ? 'DELIVERED' : 'FAILED';
+    verificationStore.recordWebhookOutcome(session.id, delivered, response.status);
+    return { status: delivered, httpCode: response.status, signature };
+  } catch {
+    verificationStore.recordWebhookOutcome(session.id, 'FAILED', 0);
+    return { status: 'FAILED', httpCode: 0, signature };
+  }
+}
+
+function setPublicNoCredentialsCors(res: Response) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '64kb' }));
+
+  // =========================================================================
+  // OPEN-SOURCE DROP-IN CHECKOUT SDK (/sdk/aegispay.js)
+  // =========================================================================
+  app.get('/sdk/aegispay.js', (req, res) => {
+    const origin = getRequestOrigin(req);
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.send(buildEmbedSdkScript(origin));
+  });
+
+  // Same-origin console session bootstrap (never emits wildcard CORS)
+  app.get('/api/gateway/console-bootstrap', (req, res) => {
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (secFetchSite !== 'same-origin' && !isSameOriginBrowserRequest(req)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    res.json({
+      consoleToken: CONSOLE_SESSION_TOKEN,
+      apiKeyConfigured: Boolean(ENV_API_KEY),
+      bridgeSecretConfigured: Boolean(ENV_BRIDGE_SECRET),
+      gatewayOrigin: getRequestOrigin(req),
+    });
+  });
+
+  // Health check
+  app.get('/api/gateway/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      license: 'MIT',
+      openSource: true,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // =========================================================================
+  // PUBLIC OPEN-SOURCE REST API v1 — REAL PAYMENT SESSIONS & VERIFICATION
+  // =========================================================================
+
+  // CORS preflight for unauthenticated public buyer endpoints only
+  app.options('/api/v1/sessions/:sessionId', (_req, res) => {
+    setPublicNoCredentialsCors(res);
+    res.status(204).end();
+  });
+  app.options('/api/v1/sessions/:sessionId/submit-utr', (_req, res) => {
+    setPublicNoCredentialsCors(res);
+    res.status(204).end();
+  });
+
+  // Create a tamper-proof server payment session (called by any website/app backend or merchant console)
+  app.post('/api/v1/sessions', async (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({
+        error: 'Unauthorized. Provide Authorization: Bearer <GATEWAY_API_KEY> from your backend.',
+      });
+      return;
+    }
+
+    const body = req.body ?? {};
+    const amount = Number(body.amount);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 10_000_000) {
+      res.status(400).json({ error: 'Valid positive amount (1 to 10,000,000) is required.' });
+      return;
+    }
+
+    const merchantVpa = typeof body.merchantVpa === 'string' ? body.merchantVpa.trim() : '';
+    if (merchantVpa && !merchantVpa.includes('@')) {
+      res.status(400).json({ error: 'merchantVpa must be a valid UPI ID (e.g. merchant@bank).' });
+      return;
+    }
+
+    const webhookUrl = typeof body.webhookUrl === 'string' ? body.webhookUrl.trim() : '';
+    if (webhookUrl) {
+      const check = validateWebhookUrlSafe(webhookUrl);
+      if (!check.valid) {
+        res.status(400).json({ error: check.reason || 'Webhook URL blocked by security policy.' });
+        return;
+      }
+    }
+
+    const session = verificationStore.createSession({
+      orderId: typeof body.orderId === 'string' ? body.orderId : '',
+      amount,
+      currency: body.currency === 'USD' || body.currency === 'EUR' ? body.currency : 'INR',
+      description: typeof body.description === 'string' ? body.description : 'Merchant Payment',
+      merchantName: typeof body.merchantName === 'string' ? body.merchantName : 'AegisPay Commerce',
+      merchantSupportEmail:
+        typeof body.merchantSupportEmail === 'string' ? body.merchantSupportEmail : '',
+      accentColor: typeof body.accentColor === 'string' ? body.accentColor : '#1D4ED8',
+      merchantVpa: merchantVpa || 'aegispay.merchant@okaxis',
+      payoutAccountName:
+        typeof body.payoutAccountName === 'string' ? body.payoutAccountName : '',
+      payoutBankName: typeof body.payoutBankName === 'string' ? body.payoutBankName : '',
+      payoutAccountNumber:
+        typeof body.payoutAccountNumber === 'string' ? body.payoutAccountNumber : '',
+      payoutIfscOrSwift:
+        typeof body.payoutIfscOrSwift === 'string' ? body.payoutIfscOrSwift : '',
+      customerName: typeof body.customerName === 'string' ? body.customerName : '',
+      customerEmail: typeof body.customerEmail === 'string' ? body.customerEmail : '',
+      returnUrl: typeof body.returnUrl === 'string' ? body.returnUrl : '',
+      webhookUrl,
+      ttlMinutes: Number(body.ttlMinutes) || 30,
+    });
+
+    const origin = getRequestOrigin(req);
+    const publicPayload = await buildPublicSessionPayload(session, origin);
+    res.status(201).json(publicPayload);
+  });
+
+  // List active server sessions for Merchant Console (authenticated, no wildcard CORS)
+  app.get('/api/v1/sessions', (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    res.json({
+      sessions: verificationStore.listSessions(50),
+      bankAlerts: verificationStore.listBankAlerts(50),
+    });
+  });
+
+  // Public customer/app read endpoint: fetch authoritative session & live verification status
+  app.get('/api/v1/sessions/:sessionId', async (req, res) => {
+    setPublicNoCredentialsCors(res);
+    const session = verificationStore.getSession(String(req.params.sessionId || ''));
+    if (!session) {
+      res.status(404).json({ error: 'Payment session not found.' });
+      return;
+    }
+    const payload = await buildPublicSessionPayload(session, getRequestOrigin(req));
+    res.json(payload);
+  });
+
+  // Public customer endpoint: submit 12-digit UTR / Bank Ref (with anti-replay & instant bank-alert auto-match)
+  app.post('/api/v1/sessions/:sessionId/submit-utr', async (req, res) => {
+    setPublicNoCredentialsCors(res);
+    const body = req.body ?? {};
+    const rail = body.rail === 'BANK_TRANSFER' ? 'BANK_TRANSFER' : 'UPI';
+
+    const result = verificationStore.submitCustomerUtr(String(req.params.sessionId || ''), {
+      utr: typeof body.utr === 'string' ? body.utr : '',
+      rail,
+      payerVpa: typeof body.payerVpa === 'string' ? body.payerVpa : undefined,
+      customerName: typeof body.customerName === 'string' ? body.customerName : undefined,
+      customerEmail: typeof body.customerEmail === 'string' ? body.customerEmail : undefined,
+    });
+
+    if (!result.ok || !result.session) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+
+    if (result.autoConfirmed) {
+      await dispatchRealSignedWebhook(result.session, 'payment.confirmed');
+    }
+
+    const payload = await buildPublicSessionPayload(result.session, getRequestOrigin(req));
+    res.json({ ...payload, autoConfirmed: Boolean(result.autoConfirmed) });
+  });
+
+  // Real Bank SMS / Email Alert Ingestion Bridge (Android Tasker / MacroDroid / SMS Forwarder / Email Webhook)
+  app.post('/api/v1/bank-alerts/ingest', async (req, res) => {
+    if (!isAuthorizedMerchantRequest(req, true)) {
+      res.status(401).json({
+        error: 'Unauthorized. Provide X-AegisPay-Bridge-Secret or Authorization: Bearer token.',
+      });
+      return;
+    }
+
+    const body = req.body ?? {};
+    const result = verificationStore.ingestBankAlert({
+      rawText: typeof body.rawText === 'string' ? body.rawText : typeof body.message === 'string' ? body.message : undefined,
+      amount: body.amount !== undefined ? Number(body.amount) : undefined,
+      currency: body.currency === 'USD' || body.currency === 'EUR' ? body.currency : 'INR',
+      utr: typeof body.utr === 'string' ? body.utr : undefined,
+      senderHint: typeof body.sender === 'string' ? body.sender : undefined,
+    });
+
+    if (!result.ok || !result.alert) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+
+    let webhookOutcome = null;
+    if (result.confirmedSession) {
+      webhookOutcome = await dispatchRealSignedWebhook(
+        result.confirmedSession,
+        'payment.confirmed'
+      );
+    }
+
+    res.json({
+      alert: result.alert,
+      matched: Boolean(result.confirmedSession),
+      confirmedSession: result.confirmedSession || null,
+      webhookOutcome,
+    });
+  });
+
+  // Manual Merchant Confirmation (confirms session on server + fires real outbound HMAC webhook)
+  app.post('/api/v1/sessions/:sessionId/confirm', async (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+
+    const utrOverride = typeof req.body?.utr === 'string' ? req.body.utr : undefined;
+    const result = verificationStore.confirmSessionManually(
+      String(req.params.sessionId || ''),
+      utrOverride
+    );
+    if (!result.ok || !result.session) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+
+    const webhookOutcome = await dispatchRealSignedWebhook(result.session, 'payment.confirmed');
+    res.json({ session: result.session, webhookOutcome });
+  });
+
+  // Manual Merchant Rejection (marks session REJECTED + fires signed webhook)
+  app.post('/api/v1/sessions/:sessionId/reject', async (req, res) => {
+    if (!isAuthorizedMerchantRequest(req)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+
+    const result = verificationStore.rejectSessionManually(String(req.params.sessionId || ''));
+    if (!result.ok || !result.session) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+
+    const webhookOutcome = await dispatchRealSignedWebhook(result.session, 'payment.rejected');
+    res.json({ session: result.session, webhookOutcome });
+  });
+
+  // =========================================================================
+  // EXISTING GATEWAY CRYPTO, CARD TOKENIZATION, 3DS, QR & WEBHOOK ENDPOINTS
+  // =========================================================================
+
+  // PCI-safe Card Tokenization & optional 3-D Secure Challenge creation
+  app.post('/api/gateway/tokenize-card', (req, res) => {
+    const { cardNumber, expMonth, expYear, cvc, require3ds, orderId } = req.body ?? {};
+    if (typeof cardNumber !== 'string' || typeof cvc !== 'string') {
+      res.status(400).json({ error: 'Card number and CVC are required.' });
+      return;
+    }
+
+    const result = tokenizeCardServerSide({
+      cardNumber,
+      expMonth: Number(expMonth),
+      expYear: Number(expYear),
+      cvc,
+    });
+
+    if (!result.ok) {
+      res.status(422).json({ error: result.error });
+      return;
+    }
+
+    const challenge = require3ds ? create3dsChallenge(String(orderId || 'ORD_CARD')) : null;
+    const authCode = require3ds ? '' : `AUTH${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
+    res.json({
+      token: result.data,
+      authCode,
+      threeDsChallenge: challenge
+        ? {
+            challengeId: challenge.challengeId,
+            expiresAt: challenge.expiresAt,
+            demoOtpHint: '123456',
+          }
+        : null,
+    });
+  });
+
+  // 3-D Secure Challenge OTP Verification
+  app.post('/api/gateway/verify-3ds', (req, res) => {
+    const { challengeId, otp } = req.body ?? {};
+    if (typeof challengeId !== 'string' || typeof otp !== 'string') {
+      res.status(400).json({ error: 'Challenge ID and OTP are required.' });
+      return;
+    }
+
+    const verification = verify3dsChallenge(challengeId, otp);
+    if (!verification.verified) {
+      res.status(401).json({ verified: false, error: verification.error });
+      return;
+    }
+
+    res.json({ verified: true, authCode: verification.authCode });
+  });
+
+  // Genuine ISO/IEC 18004 Scannable UPI QR Code Generator
+  app.post('/api/gateway/upi-qr', async (req, res) => {
+    const { vpa, merchantName, amount, orderId, currency } = req.body ?? {};
+    if (typeof vpa !== 'string' || !vpa.includes('@')) {
+      res.status(400).json({ error: 'A valid UPI VPA handle (e.g. merchant@bank) is required.' });
+      return;
+    }
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0 || numericAmount > 10_000_000) {
+      res.status(400).json({ error: 'Amount must be a valid positive number.' });
+      return;
+    }
+
+    const upiUri = buildUpiIntentUri({
+      vpa,
+      merchantName: typeof merchantName === 'string' ? merchantName : 'AegisPay Merchant',
+      amount: numericAmount,
+      orderId: typeof orderId === 'string' ? orderId : 'ORD_UPI',
+      currency: typeof currency === 'string' ? currency : 'INR',
+    });
+
+    try {
+      const qrDataUrl = await QRCode.toDataURL(upiUri, {
+        errorCorrectionLevel: 'M',
+        margin: 2,
+        width: 240,
+        color: {
+          dark: '#0F172A',
+          light: '#FFFFFF',
+        },
+      });
+      res.json({ upiUri, qrDataUrl });
+    } catch {
+      res.status(500).json({ error: 'Failed to generate UPI QR matrix.' });
+    }
+  });
+
+  // Rotate API Key Pair (returns secret once + SHA-256 hint)
+  app.post('/api/gateway/keys/rotate', (_req, res) => {
+    const pair = generateApiKeyPair();
+    res.json({
+      publishableKey: pair.publishableKey,
+      secretKey: pair.secretKey,
+      secretKeyHint: pair.secretKeyHint,
+    });
+  });
+
+  // Sign and Simulate/Validate SSRF-Safe Webhook Dispatch
+  app.post('/api/gateway/webhooks/sign', (req, res) => {
+    const { endpoint, event, payload } = req.body ?? {};
+    const urlStr = typeof endpoint === 'string' ? endpoint.trim() : '';
+    const urlCheck = validateWebhookUrlSafe(urlStr);
+    if (!urlCheck.valid) {
+      res.status(400).json({ error: urlCheck.reason });
+      return;
+    }
+
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const deliveryId = `whd_${crypto.randomBytes(6).toString('hex')}`;
+    const canonicalPayload = JSON.stringify({
+      deliveryId,
+      event: typeof event === 'string' ? event : 'payment.captured',
+      timestamp: timestampSec,
+      ...(typeof payload === 'object' && payload !== null ? payload : {}),
+    });
+
+    const signature = signWebhookPayload(canonicalPayload, timestampSec, WEBHOOK_SIGNING_SECRET);
+
+    res.json({
+      deliveryId,
+      timestamp: timestampSec,
+      signature,
+      payload: canonicalPayload,
+      status: urlStr ? 'SIMULATED' : 'SKIPPED',
+      httpCode: urlStr ? 200 : 0,
+      headers: {
+        'X-AegisPay-Signature': signature,
+        'X-AegisPay-Timestamp': String(timestampSec),
+        'X-AegisPay-Delivery-Id': deliveryId,
+      },
+    });
+  });
+
+  // Verify HMAC-SHA256 Webhook Signature (Timing-Safe)
+  app.post('/api/gateway/webhooks/verify', (req, res) => {
+    const { payload, timestamp, signature } = req.body ?? {};
+    if (typeof payload !== 'string' || typeof signature !== 'string') {
+      res.status(400).json({ valid: false, error: 'Payload and signature strings are required.' });
+      return;
+    }
+    const tsNum = Number(timestamp);
+    if (!Number.isFinite(tsNum) || tsNum <= 0) {
+      res.status(400).json({ valid: false, error: 'Valid numeric timestamp is required.' });
+      return;
+    }
+
+    const valid = verifyWebhookSignature(payload, tsNum, signature.trim(), WEBHOOK_SIGNING_SECRET);
+    res.json({ valid });
+  });
+
+  // Vite middleware in development; static dist in production
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const PORT = 3000;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`AegisPay Open-Source Gateway running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+void startServer();

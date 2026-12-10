@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
@@ -311,15 +310,15 @@ async function startServer() {
     }
     res.json(
       buildConsoleBootstrapPayload({
-        envApiKey: ENV_API_KEY,
-        envBridgeSecret: ENV_BRIDGE_SECRET,
-        envWebhookSecret: ENV_WEBHOOK_SECRET_RAW,
+        hasApiKey: Boolean(ENV_API_KEY),
+        hasBridgeSecret: Boolean(ENV_BRIDGE_SECRET),
+        hasWebhookSigningKey: ENV_WEBHOOK_SECRET_RAW.length >= 16,
         gatewayOrigin: getRequestOrigin(req),
       })
     );
   });
 
-  // Optional lazy Cloud Sync config (merchant-only, same-origin; reads from server env vars or local gitignored file)
+  // Optional lazy Cloud Sync config (merchant-only, same-origin; reads exclusively from server env vars)
   app.get('/api/gateway/cloud-sync-config', (req, res) => {
     if (!isAuthorizedMerchantRequest(req)) {
       res.status(401).json({ enabled: false, error: 'Unauthorized.' });
@@ -331,55 +330,23 @@ async function startServer() {
     const envApiKey = (process.env.FIREBASE_API_KEY || '').trim();
     const envAuthDomain = (process.env.FIREBASE_AUTH_DOMAIN || '').trim();
     const envDatabaseId = (process.env.FIREBASE_DATABASE_ID || '').trim();
-    if (envProjectId && envAppId && envApiKey && envAuthDomain && envDatabaseId) {
-      res.json({
-        enabled: true,
-        config: {
-          projectId: envProjectId,
-          appId: envAppId,
-          apiKey: envApiKey,
-          authDomain: envAuthDomain,
-          firestoreDatabaseId: envDatabaseId,
-          storageBucket: (process.env.FIREBASE_STORAGE_BUCKET || '').trim(),
-          messagingSenderId: (process.env.FIREBASE_MESSAGING_SENDER_ID || '').trim(),
-        },
-      });
+    if (!envProjectId || !envAppId || !envApiKey || !envAuthDomain || !envDatabaseId) {
+      res.json({ enabled: false });
       return;
     }
 
-    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
-    if (!configPath.startsWith(__dirname + path.sep) || !fs.existsSync(configPath)) {
-      res.json({ enabled: false });
-      return;
-    }
-    try {
-      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
-      const projectId = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
-      const appId = typeof parsed.appId === 'string' ? parsed.appId.trim() : '';
-      const apiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '';
-      const authDomain = typeof parsed.authDomain === 'string' ? parsed.authDomain.trim() : '';
-      const firestoreDatabaseId =
-        typeof parsed.firestoreDatabaseId === 'string' ? parsed.firestoreDatabaseId.trim() : '';
-      if (!projectId || !appId || !apiKey || !authDomain || !firestoreDatabaseId) {
-        res.json({ enabled: false });
-        return;
-      }
-      res.json({
-        enabled: true,
-        config: {
-          projectId,
-          appId,
-          apiKey,
-          authDomain,
-          firestoreDatabaseId,
-          storageBucket: typeof parsed.storageBucket === 'string' ? parsed.storageBucket : '',
-          messagingSenderId:
-            typeof parsed.messagingSenderId === 'string' ? parsed.messagingSenderId : '',
-        },
-      });
-    } catch {
-      res.json({ enabled: false });
-    }
+    res.json({
+      enabled: true,
+      config: {
+        projectId: envProjectId,
+        appId: envAppId,
+        apiKey: envApiKey,
+        authDomain: envAuthDomain,
+        firestoreDatabaseId: envDatabaseId,
+        storageBucket: (process.env.FIREBASE_STORAGE_BUCKET || '').trim(),
+        messagingSenderId: (process.env.FIREBASE_MESSAGING_SENDER_ID || '').trim(),
+      },
+    });
   });
 
   // Health check

@@ -6,7 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
-firebase-applet-config.json
-firebase_applet_config.xml
+firebase-applet-config*.json
+firebase_applet_config*.xml
 data/
 .playwright-cli/

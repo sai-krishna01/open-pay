@@ -116,18 +116,18 @@ export function evaluateMerchantAuthorization(
 
 /**
  * Builds a strictly secret-free console status response.
- * Never includes any API key, webhook secret, bridge secret, or session token.
+ * Accepts only booleans so raw credentials never enter the response builder.
  */
 export function buildConsoleBootstrapPayload(input: {
-  envApiKey: string;
-  envBridgeSecret: string;
-  envWebhookSecret: string;
+  hasApiKey: boolean;
+  hasBridgeSecret: boolean;
+  hasWebhookSigningKey: boolean;
   gatewayOrigin: string;
 }): ConsoleBootstrapPayload {
   return {
-    apiKeyConfigured: Boolean(input.envApiKey.trim()),
-    bridgeSecretConfigured: Boolean(input.envBridgeSecret.trim()),
-    webhookSecretConfigured: input.envWebhookSecret.trim().length >= 16,
+    apiKeyConfigured: Boolean(input.hasApiKey),
+    bridgeSecretConfigured: Boolean(input.hasBridgeSecret),
+    webhookSecretConfigured: Boolean(input.hasWebhookSigningKey),
     gatewayOrigin: input.gatewayOrigin,
     zeroKeyCheckoutEnabled: true,
   };

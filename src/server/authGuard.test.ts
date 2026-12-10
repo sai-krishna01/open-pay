@@ -11,27 +11,26 @@ function randomTestValue(byteLength = 16): string {
   return crypto.randomBytes(byteLength).toString('hex');
 }
 
-test('console bootstrap payload never exposes tokens, API keys, or secret strings', () => {
-  const sampleApiCredential = randomTestValue(16);
-  const sampleBridgeCredential = randomTestValue(16);
-  const sampleWebhookCredential = randomTestValue(16);
-
+test('console bootstrap payload exposes only non-secret status booleans', () => {
   const payload = buildConsoleBootstrapPayload({
-    envApiKey: sampleApiCredential,
-    envBridgeSecret: sampleBridgeCredential,
-    envWebhookSecret: sampleWebhookCredential,
+    hasApiKey: true,
+    hasBridgeSecret: true,
+    hasWebhookSigningKey: true,
     gatewayOrigin: 'https://pay.example.com',
   });
 
-  const serialized = JSON.stringify(payload);
   assert.equal(payload.apiKeyConfigured, true);
   assert.equal(payload.bridgeSecretConfigured, true);
   assert.equal(payload.webhookSecretConfigured, true);
   assert.equal(payload.zeroKeyCheckoutEnabled, true);
   assert.equal('consoleToken' in (payload as unknown as Record<string, unknown>), false);
-  assert.equal(serialized.includes(sampleApiCredential), false);
-  assert.equal(serialized.includes(sampleBridgeCredential), false);
-  assert.equal(serialized.includes(sampleWebhookCredential), false);
+  assert.deepEqual(Object.keys(payload).sort(), [
+    'apiKeyConfigured',
+    'bridgeSecretConfigured',
+    'gatewayOrigin',
+    'webhookSecretConfigured',
+    'zeroKeyCheckoutEnabled',
+  ]);
 });
 
 test('when GATEWAY_API_KEY is configured, same-origin headers alone cannot bypass auth', () => {
